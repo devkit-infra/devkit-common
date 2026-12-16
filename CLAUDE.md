@@ -346,6 +346,14 @@ go vet ./... && test -z "$(gofmt -l .)"         # what CI runs
   never touched, services match on its text. `logvalues_test.go` runs every
   statement shape on a DryRun handle; the duplicate-key case is a subtest of
   `TestAgainstMySQL` so that CI's mysql job runs it.
+  *`Tx`* (v0.83.0, `tx.go`): a transaction that reruns after a deadlock;
+  several services had each written their own. Only 1213, not 1205: the statement has already
+  waited 50 s by then. The random wait before a rerun is needed, see
+  `retryDeadlock`. Nested (`ConnPool` is a `gorm.TxCommitter`) it must run
+  once: a deadlock ends the whole transaction, not the savepoint, so an inner
+  rerun would commit without what the outer one had written. The subtest in
+  `TestAgainstMySQL` first proves that its two transactions do deadlock
+  under plain `db.Transaction`.
 - `redisx`: the `mysqlx` shape for Redis / Valkey (`Config` with enabled /
   source / role, `Target`, `Open` with `redisotel` tracing, `New` for programs
   that are not services). `source platform` reuses `mysqlx.ResolveKind` with

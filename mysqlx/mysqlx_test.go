@@ -62,6 +62,7 @@ func TestAgainstMySQL(t *testing.T) {
 	}
 	t.Run("resolve and open", func(t *testing.T) { testResolveAndOpen(t, root) })
 	t.Run("failed insert logs no values", func(t *testing.T) { testFailedInsertLogsNoValues(t, root) })
+	t.Run("tx runs a deadlock again", func(t *testing.T) { testTx(t, root) })
 }
 
 func TestAutoMigrateNeverOnInTakeover(t *testing.T) {

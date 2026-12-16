@@ -345,6 +345,18 @@ mysql:
   transactions passed explicitly (`repo.WithTx(tx)`), the writes of a money
   path in one explicit transaction; `SkipDefaultTransaction` is on, one
   statement is one statement.
+- **`mysqlx.Tx(ctx, r.db, func(tx *gorm.DB) error {...})`** (v0.83.0) is
+  `db.Transaction` that runs the whole transaction again when MySQL rolled it
+  back as the victim of a deadlock (1213), three times at most, with a WARN
+  and a few random milliseconds in between. Use it where transactions that run
+  at the same time write neighbouring rows: several replicas saving into one
+  table, "check that it is not there, then insert". The function may run more
+  than once, so everything in it goes through `tx` (no RPC, no HTTP, no Redis
+  write), it assigns the outer variables anew on every run, and it returns the
+  error of a failed statement (wrapped with `%w` is fine): turned into a
+  business error, the deadlock is no longer recognised. A lock wait timeout
+  (1205) is not retried. Inside another transaction it runs once, because the
+  deadlock ended the outer one too.
 - `rt` belongs to the framework: a service takes from it, never adds to it.
 
 ### Schema from the models: `rt.AutoMigrate`
