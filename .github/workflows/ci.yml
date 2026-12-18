@@ -18,6 +18,23 @@ jobs:
       # clients' shared circuit breaker, TestClientsComeAndGoWithoutARace)
       - run: go test -race ./...
 
+  # Known vulnerabilities this module's code can reach, in its dependencies and
+  # in the standard library (v0.83.1 was a release for nothing else: five
+  # dependencies had been left behind and nothing said so). It runs on the
+  # newest patch release of the team's Go, not on the go.mod minimum the tests
+  # use: the question is whether a dependency has to be raised, and an old
+  # standard library would bury that under findings of its own. Raise the
+  # version here together with the go directive in go.mod.
+  vuln:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          check-latest: true
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   # The tests above put fakes underneath nacosx. This one runs it against a
   # real server, where the assumptions the fakes are built on are checked.
   nacos:

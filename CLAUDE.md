@@ -890,3 +890,14 @@ go vet ./... && test -z "$(gofmt -l .)"         # what CI runs
   modules ("ambiguous import"). If that error comes back after a dependency
   bump, `go get google.golang.org/genproto@latest` fixes it.
 - Docs come in pairs: `README.md` and `README.zh-CN.md`, same structure.
+- Known vulnerabilities: `go run golang.org/x/vuln/cmd/govulncheck@latest ./...`
+  (CI job `vuln`, on the newest Go patch). A finding in a dependency is fixed
+  here with `go get <module>@<fixed version> && go mod tidy`; a finding in the
+  standard library is the Go patch version of the machine, not this module.
+  v0.83.1 (2026-12-18) raised x/net, brotli, klauspost/compress, pgx and ch-go
+  for that reason, after a project found them on its own services.
+- `github.com/ClickHouse/ch-go` and `github.com/ClickHouse/clickhouse-go/v2`
+  go up together. Both are indirect (gorm.io/plugin/opentelemetry imports
+  gorm.io/driver/clickhouse, nothing here talks to ClickHouse): ch-go v0.65.0
+  changed its `compress` package and clickhouse-go v2.30.0 no longer compiles
+  against it; v2.32.0 is the first that requires ch-go v0.65.0.
