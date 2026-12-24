@@ -1,7 +1,9 @@
 package kitexx
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -42,6 +44,7 @@ const (
 	defaultRPCTimeout     = 3 * time.Second
 	defaultConnectTimeout = time.Second
 	defaultRPCRetries     = 1
+	maxRPCRetries         = 5 // Kitex's own limit; its policy panics above it
 )
 
 func (c RPCClientConfig) retries() int {
@@ -53,6 +56,13 @@ func (c RPCClientConfig) retries() int {
 
 func (c RPCClientConfig) breaker() bool { return c.Breaker == nil || *c.Breaker }
 
+func (c RPCClientConfig) validate() error {
+	if n := c.retries(); n > maxRPCRetries {
+		return fmt.Errorf("kitexx: rpc_client.retries is %d, the most is %d", n, maxRPCRetries)
+	}
+	return nil
+}
+
 // rpcClientOptions are the protections of every client this service makes.
 func rpcClientOptions(cfg Config) []client.Option {
 	c := cfg.RPCClient
@@ -61,7 +71,11 @@ func rpcClientOptions(cfg Config) []client.Option {
 		client.WithConnectTimeout(c.ConnectTimeout.Or(defaultConnectTimeout)),
 	}
 	if n := c.retries(); n > 0 {
-		p := retry.NewFailurePolicyWithResultRetry(&retry.ShouldResultRetry{ErrorRetry: retryOnlyUnsent})
+		// NotRetryForTimeout is not implied by ErrorRetryWithCtx: Kitex asks
+		// "was it a timeout" first and by itself, and resends on yes. Until
+		// v0.84.0 it was missing, and every call that timed out was sent
+		// twice, whatever retryOnlyUnsent said.
+		p := retry.NewFailurePolicyWithResultRetry(&retry.ShouldResultRetry{ErrorRetryWithCtx: retryOnlyUnsent, NotRetryForTimeout: true})
 		p.WithMaxRetryTimes(n)
 		opts = append(opts, client.WithFailureRetry(p))
 	}
@@ -100,7 +114,7 @@ func breakerPerClient() client.Option {
 // retryOnlyUnsent says yes only for errors that mean the request never
 // reached a server: no instance, no connection. Everything else (timeout,
 // handler error, transport error after sending) may have been executed.
-func retryOnlyUnsent(err error, _ rpcinfo.RPCInfo) bool {
+func retryOnlyUnsent(_ context.Context, err error, _ rpcinfo.RPCInfo) bool {
 	return errors.Is(err, kerrors.ErrGetConnection) || errors.Is(err, kerrors.ErrNoConnection) ||
 		errors.Is(err, kerrors.ErrNoDestAddress) || errors.Is(err, kerrors.ErrNoDestService)
 }

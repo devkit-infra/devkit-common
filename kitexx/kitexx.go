@@ -378,6 +378,9 @@ func DrainTimeout(cfg Config) time.Duration { return cfg.Shutdown.DrainTimeout.O
 // registry_disabled there is no discovery and the caller says where the
 // service is, client.WithHostPorts.
 func ClientOptions(cfg Config) ([]client.Option, error) {
+	if err := cfg.RPCClient.validate(); err != nil {
+		return nil, err
+	}
 	opts := append([]client.Option{
 		client.WithTransportProtocol(transport.TTHeader),
 		client.WithMetaHandler(transmeta.ClientTTHeaderHandler),
