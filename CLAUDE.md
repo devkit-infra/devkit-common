@@ -22,6 +22,26 @@ go test ./kitexx/ -run TestLoggingMiddleware    # single test
 go vet ./... && test -z "$(gofmt -l .)"         # what CI runs
 ```
 
+A test that needs a database skips without `MYSQL_TEST_DSN_ROOT`, so a plain
+`go test ./...` passes without saying anything about it (23 tests on
+2026-12-24; `go test -v ./... | grep -- '--- SKIP'` lists them, and
+`TestAgainstNacos`). CI's `mysql` job is the
+same command with the variable set, against a `mysql:8.4` service
+(`go test -race -count=1 -v ./...`, and `TESTX_REQUIRE_MYSQL=1` so that testx
+fails instead of skipping when the server does not answer). On a laptop:
+`MYSQL_TEST_DSN_ROOT='root:root@tcp(127.0.0.1:<port>)/' go test -count=1 ./...`
+against the project's local stack or a throwaway `mysql:8.4`. Do not turn that
+job back into a list of packages or `-run` names. It was one until 2026-12-24,
+nobody added to it, and fifteen tests ran nowhere from the day they were
+written, while the job stayed green: the six `TestAutoMigrate*` of
+`kitexx/migrate_test.go` (they get their database through
+`testx.WithFreshDatabase`, so no search for the variable's name finds them),
+eight of delayx (`long_test.go`, `TestOwnKindsOnly`) and starrocksx's
+`TestAgainstMySQL`. A new database test needs nothing but its skip. The
+`nacos` job still names its one test (`-run TestAgainstNacos`): a second test
+that needs `NACOS_ADDR` has to be added there by hand, or the job changed the
+same way.
+
 ## Packages
 
 - `zlog`: the company logger on zap. Design decisions that are easy to undo
@@ -345,7 +365,8 @@ go vet ./... && test -z "$(gofmt -l .)"         # what CI runs
   regexes, the value may hold quotes); the error returned to the caller is
   never touched, services match on its text. `logvalues_test.go` runs every
   statement shape on a DryRun handle; the duplicate-key case is a subtest of
-  `TestAgainstMySQL` so that CI's mysql job runs it.
+  `TestAgainstMySQL` (from the time CI's mysql job picked its tests by name;
+  it runs every test now, see Commands).
   *`Tx`* (v0.83.0, `tx.go`): a transaction that reruns after a deadlock;
   several services had each written their own. Only 1213, not 1205: the statement has already
   waited 50 s by then. The random wait before a rerun is needed, see

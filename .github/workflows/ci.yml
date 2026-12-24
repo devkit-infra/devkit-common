@@ -63,7 +63,18 @@ jobs:
         env:
           NACOS_ADDR: 127.0.0.1:8848
 
-  # mysqlx against a real MySQL: the datasource lookup and the GORM handle.
+  # Every test that needs a database, against a real MySQL. Such a test skips
+  # when MYSQL_TEST_DSN_ROOT is not set, as in the test job above and on a
+  # laptop without a MySQL, so the whole module runs here once more with it
+  # set. Not a list of packages and test names: until 2026-12-24 this job was
+  # one (go test ./delayx/ -run TestScheduler, ...), nobody added to it, and
+  # fifteen tests ran nowhere from the day they were written, under a green
+  # job: the six of rt.AutoMigrate (kitexx), eight of delayx (the long-task
+  # pool, the heartbeat, Abort) and starrocksx's. A new database test needs
+  # nothing but its skip.
+  # -race: these are concurrent paths (the delayed-task pool, the outbox
+  # relay) that the race detector of the test job never reaches. -v: the log
+  # says which tests ran and which were skipped; that is how the gap showed.
   mysql:
     runs-on: ubuntu-latest
     services:
@@ -81,18 +92,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go test ./mysqlx/ -run TestAgainstMySQL -v -count=1
+      - run: go test -race -count=1 -v ./...
         env:
           MYSQL_TEST_DSN_ROOT: root:root@tcp(127.0.0.1:13306)/
-      # the outbox relay against the same MySQL and an in-process Kafka (kfake)
-      - run: go test ./kafkax/ -run TestOutbox -v -count=1
-        env:
-          MYSQL_TEST_DSN_ROOT: root:root@tcp(127.0.0.1:13306)/
-      # testx's database Runtime against the same MySQL
-      - run: go test ./testx/ -run TestRuntimeMySQL -v -count=1
-        env:
-          MYSQL_TEST_DSN_ROOT: root:root@tcp(127.0.0.1:13306)/
-      # the delayed-task scheduler against the same MySQL
-      - run: go test ./delayx/ -run TestScheduler -v -count=1
-        env:
-          MYSQL_TEST_DSN_ROOT: root:root@tcp(127.0.0.1:13306)/
+          # testx: a MySQL that does not answer fails the test, it does not skip it
+          TESTX_REQUIRE_MYSQL: "1"
