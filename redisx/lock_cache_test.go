@@ -3,6 +3,9 @@ package redisx
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -182,5 +185,191 @@ func TestCache(t *testing.T) {
 	n := NewCache[member](nil, "member", time.Minute)
 	if m, err := n.Get(ctx, "1", load); err != nil || m.UID != 42 {
 		t.Fatal(err)
+	}
+}
+
+// quietly runs fn the way the framework runs a handler: a panic is recovered
+// and the process lives on.
+func quietly(fn func()) (panicked any) {
+	defer func() { panicked = recover() }()
+	fn()
+	return nil
+}
+
+func TestLockIsGivenBackWhenFnPanics(t *testing.T) {
+	srv, cli := testClient(t)
+	if p := quietly(func() {
+		_ = WithLock(context.Background(), cli, "settle:9", time.Second, func(context.Context) error { panic("in a settlement") })
+	}); p != "in a settlement" {
+		t.Fatalf("the panic goes on to the caller, got %v", p)
+	}
+	if srv.Exists("lock:member:settle:9") {
+		t.Fatal("the lock is still held")
+	}
+	if err := WithLock(context.Background(), cli, "settle:9", time.Second, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("the next one: %v", err)
+	}
+}
+
+// TestLockHolderCutOffFromRedisStops: replica A holds the lock and loses its
+// route to Redis; B, which has one, gets the lock when A's has run out. By
+// then A's work must have been told to stop, and A must not report success.
+func TestLockHolderCutOffFromRedisStops(t *testing.T) {
+	srv, b := testClient(t)
+	var cut atomic.Bool
+	var mu sync.Mutex
+	var conns []net.Conn
+	a := redis.NewClient(&redis.Options{Addr: srv.Addr(), ClientName: "member", MaxRetries: -1, Dialer: func(_ context.Context, network, addr string) (net.Conn, error) {
+		if cut.Load() {
+			return nil, errors.New("no route to redis")
+		}
+		c, err := net.Dial(network, addr)
+		mu.Lock()
+		conns = append(conns, c)
+		mu.Unlock()
+		return c, err
+	}})
+	t.Cleanup(func() { _ = a.Close() })
+
+	const ttl = time.Second
+	begun := time.Now()
+	err := WithLock(context.Background(), a, "settle:77", ttl, func(ctx context.Context) error {
+		cut.Store(true)
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		select {
+		case <-ctx.Done():
+			if since := time.Since(begun); since >= ttl {
+				t.Errorf("told to stop after %s, the lock runs out after %s", since, ttl)
+			}
+			return errors.New("settlement rolled back")
+		case <-time.After(3 * ttl):
+			t.Error("the work went on without the lock")
+			return nil
+		}
+	})
+	if !errors.Is(err, ErrLockLost) || !strings.Contains(err.Error(), "settlement rolled back") {
+		t.Fatalf("A's result: %v", err)
+	}
+	srv.FastForward(ttl)
+	if err := WithLock(context.Background(), b, "settle:77", ttl, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("B: %v", err)
+	}
+}
+
+func TestCacheLoaderPanicBlocksNobody(t *testing.T) {
+	_, cli := testClient(t)
+	for name, rdb := range map[string]*redis.Client{"redis": cli, "no redis": nil} {
+		t.Run(name, func(t *testing.T) {
+			zlogtest.Discard(t)
+			c := NewCache[member](rdb, "member", time.Minute)
+			loading, waiting := make(chan struct{}), make(chan error, 1)
+			go func() {
+				<-loading
+				_, err := c.Get(context.Background(), "42", func(context.Context) (member, error) { return member{UID: 42}, nil })
+				waiting <- err
+			}()
+			if p := quietly(func() {
+				_, _ = c.Get(context.Background(), "42", func(context.Context) (member, error) {
+					close(loading)
+					time.Sleep(100 * time.Millisecond) // the other one is waiting for this result
+					panic("nil map in the loader")
+				})
+			}); p == nil {
+				t.Fatal("the panic goes on to the caller")
+			}
+			select {
+			case err := <-waiting:
+				if err != nil && !errors.Is(err, ErrLoaderPanicked) {
+					t.Fatalf("the one that waited: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("the one that waited is blocked for good")
+			}
+			if m, err := c.Get(context.Background(), "42", func(context.Context) (member, error) { return member{UID: 42}, nil }); err != nil || m.UID != 42 {
+				t.Fatalf("the next one: %+v %v", m, err)
+			}
+		})
+	}
+}
+
+// TestCacheWaitersOutliveTheLoader: the request that loads is cancelled. The
+// others were only waiting for its result; one of them loads instead, and one
+// whose own deadline comes first leaves at that deadline.
+func TestCacheWaitersOutliveTheLoader(t *testing.T) {
+	_, cli := testClient(t)
+	c := NewCache[member](cli, "member", time.Minute)
+	first, cancelFirst := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	go func() {
+		_, _ = c.Get(first, "7", func(ctx context.Context) (member, error) {
+			close(started)
+			<-ctx.Done()
+			return member{}, ctx.Err()
+		})
+	}()
+	<-started
+	var loads atomic.Int32
+	load := func(context.Context) (member, error) {
+		loads.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		return member{UID: 7}, nil
+	}
+
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	begun := time.Now()
+	if _, err := c.Get(short, "7", load); !errors.Is(err, context.DeadlineExceeded) || time.Since(begun) > time.Second {
+		t.Fatalf("a waiter leaves at its own deadline: %v after %s", err, time.Since(begun))
+	}
+	errs := make(chan error, 5)
+	for i := 0; i < cap(errs); i++ {
+		go func() {
+			m, err := c.Get(context.Background(), "7", load)
+			if err == nil && m.UID != 7 {
+				err = fmt.Errorf("wrong value %+v", m)
+			}
+			errs <- err
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	cancelFirst()
+	for i := 0; i < cap(errs); i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("a waiter got the first one's cancellation: %v", err)
+		}
+	}
+	if n := loads.Load(); n != 1 {
+		t.Errorf("one of them loads for all: %d loads", n)
+	}
+}
+
+// TestCommandsEndWithTheirContext: a server that accepts connections and
+// answers nothing. go-redis ignores the deadline of a command's ctx unless
+// told otherwise, and retries for forty seconds.
+func TestCommandsEndWithTheirContext(t *testing.T) {
+	srv, _ := testClient(t)
+	cli, err := Open(context.Background(), Target{Addr: srv.Addr()}, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	opts := *cli.Options()
+	opts.Addr, opts.Dialer = silent.Addr().String(), nil
+	hung := redis.NewClient(&opts)
+	t.Cleanup(func() { _ = hung.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	begun := time.Now()
+	if err := hung.Get(ctx, "k").Err(); err == nil || time.Since(begun) > 2*time.Second {
+		t.Fatalf("err=%v after %s", err, time.Since(begun))
 	}
 }

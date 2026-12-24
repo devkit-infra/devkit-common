@@ -41,7 +41,7 @@ type Cache[T any] struct {
 	ttl         time.Duration
 	notFound    error
 	negativeTTL time.Duration
-	flight      sync.Map // id -> *call
+	flight      sync.Map // id -> *call[T]
 	warnedAt    time.Time
 	warnMu      sync.Mutex
 }
@@ -70,13 +70,22 @@ func (c *Cache[T]) Negative(notFound error, negativeTTL time.Duration) *Cache[T]
 
 const tombstone = "\x00nf"
 
-type call struct {
-	wg  sync.WaitGroup
-	val any
-	err error
+// call is one run of the loader that several Gets wait for. val and err are
+// written before done is closed.
+type call[T any] struct {
+	done chan struct{}
+	val  T
+	err  error
 }
 
-// Get returns the value for id, from the cache or from load.
+// ErrLoaderPanicked is what the Gets that waited for a loader get when it
+// panicked. The Get that ran it gets the panic.
+var ErrLoaderPanicked = errors.New("redisx: the cache loader panicked")
+
+// Get returns the value for id, from the cache or from load. While one Get
+// loads, others of the same id in this process wait for its result, each no
+// longer than its own ctx allows; when the one that loads gives up because its
+// own ctx ended, one of the others loads instead of failing with it.
 func (c *Cache[T]) Get(ctx context.Context, id string, load func(ctx context.Context) (T, error)) (T, error) {
 	var zero T
 	key := keyOf(c.rdb, "cache", c.name+":"+id)
@@ -101,21 +110,43 @@ func (c *Cache[T]) Get(ctx context.Context, id string, load func(ctx context.Con
 		}
 	}
 	metricsx.CacheRequests.WithLabelValues(c.name, "miss").Inc()
-	// one loader per key per process; others wait for its result
-	cl := &call{}
-	cl.wg.Add(1)
-	if actual, loaded := c.flight.LoadOrStore(id, cl); loaded {
-		ac := actual.(*call)
-		ac.wg.Wait()
-		if ac.err != nil {
-			return zero, ac.err
+	for {
+		mine := &call[T]{done: make(chan struct{})}
+		other, waiting := c.flight.LoadOrStore(id, mine)
+		if !waiting {
+			return c.load(ctx, id, key, mine, load)
 		}
-		return ac.val.(T), nil
+		theirs := other.(*call[T])
+		select {
+		case <-theirs.done:
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		}
+		if (errors.Is(theirs.err, context.Canceled) || errors.Is(theirs.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+			continue
+		}
+		if theirs.err != nil {
+			return zero, theirs.err
+		}
+		return theirs.val, nil
 	}
-	v, err := load(ctx)
-	cl.val, cl.err = v, err
-	cl.wg.Done()
-	c.flight.Delete(id)
+}
+
+// load runs the loader for everybody waiting on cl and stores the result.
+func (c *Cache[T]) load(ctx context.Context, id, key string, cl *call[T], load func(ctx context.Context) (T, error)) (T, error) {
+	var zero T
+	func() {
+		// Also when load panics (the framework recovers a handler's panic and
+		// the process lives on): a call left in the map would block every
+		// later Get of this id for good.
+		cl.err = ErrLoaderPanicked
+		defer func() {
+			c.flight.Delete(id)
+			close(cl.done)
+		}()
+		cl.val, cl.err = load(ctx)
+	}()
+	v, err := cl.val, cl.err
 	if err != nil {
 		if c.rdb != nil && c.notFound != nil && errors.Is(err, c.notFound) {
 			if serr := c.rdb.Set(context.WithoutCancel(ctx), key, tombstone, c.negativeTTL).Err(); serr != nil {

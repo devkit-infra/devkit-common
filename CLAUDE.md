@@ -502,14 +502,29 @@ same way.
   kitexx/guard.go. Tests use ut.PerformRequest with X-Forwarded-For.
 - `redisx` lock and cache: `Open` takes an optional service name kept as the
   connection's ClientName; `Namespace(rdb)` reads it back and `keyOf` builds
-  `lock:<svc>:<name>` / `cache:<svc>:<name>:<id>`. `WithLock`: SET NX PX with a
-  random token, a keeper goroutine extends every ttl/3 with a compare-and-
-  pexpire script and cancels fn's ctx (ErrLockLost) when the key is gone,
-  release is compare-and-del; `Wait` retries every 50ms. `Cache[T]`: GET /
-  JSON, per-process singleflight (sync.Map of calls), SET with ±10% jitter,
-  `Negative` stores a tombstone ("\x00nf") for the not-found error, Redis
-  errors fall back to the loader (warned once a minute), nil client = loader
-  only. Tests on miniredis (it supports CLIENT SETNAME).
+  `lock:<svc>:<name>` / `cache:<svc>:<name>:<id>`. `WithLock` is a lease
+  (`internal/lease`, below) under a random token; losing it cancels fn's ctx
+  (ErrLockLost), and it is given back in a defer, because a handler's panic
+  is recovered further up and the process lives on with whatever fn left
+  behind (until v0.84.0: a lock renewed for good, a cache key blocked for
+  good). `Wait` retries every 50ms. `Cache[T]`: GET / JSON, one loader per key
+  and process (sync.Map of calls; a waiter leaves at its own deadline, and
+  loads itself when the one that was loading gave up because *its* ctx
+  ended), SET with ±10% jitter, `Negative` stores a tombstone ("\x00nf") for
+  the not-found error, Redis errors fall back to the loader (warned once a
+  minute), nil client = loader only. `Open` sets `ContextTimeoutEnabled`:
+  without it go-redis ignores the deadline of a command's ctx, and a Redis
+  that accepts connections and answers nothing holds a request for 40 s.
+  Tests on miniredis (it supports CLIENT SETNAME).
+- `internal/lease`: a key in Redis held by this process (SET NX PX, renewed
+  every ttl/3, compare-and-delete), used by `redisx.WithLock` and by whatever
+  else must have one holder. The point of having it once is the second way to
+  lose a lease: Redis answering "gone" is one, Redis *not answering* until the
+  key may have run out is the other, and a ticker that only logs a failed
+  renewal misses it: two replicas then settle the same match. A watchdog
+  timer ends the lease a tenth of the ttl before the key can run out, counted
+  from when the last successful renewal was sent. It is a timer of its own
+  because the renewal itself may hang.
 - `delayx`: run-once-at-a-time tasks in the service's MySQL (`delayed_task`,
   `delayx.DDL`), the same shape as the outbox: `Schedule` inside the business
   transaction, a poller per process (`Start` from the runtime's OnStart, only

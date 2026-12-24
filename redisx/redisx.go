@@ -48,6 +48,10 @@ const (
 	RoleTenant     = "tenant"
 	RolePlatform   = "platform"
 	defaultAddr    = "127.0.0.1:6379"
+
+	// readTimeout of one attempt of a command, for a ctx without a deadline
+	// (writes follow it). A command that blocks on purpose sets its own.
+	readTimeout = 3 * time.Second
 )
 
 func (c Config) SourceName() string {
@@ -138,6 +142,11 @@ func Open(ctx context.Context, t Target, cfg Config, service ...string) (*redis.
 		PoolSize:    cfg.PoolSize,
 		DialTimeout: timeout,
 		ClientName:  name,
+		// Off by default in go-redis: a command then ignores the deadline of
+		// its ctx, and a server that accepts connections and answers nothing
+		// holds a request for forty seconds (timeouts times retries).
+		ContextTimeoutEnabled: true,
+		ReadTimeout:           readTimeout,
 	})
 	pingCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

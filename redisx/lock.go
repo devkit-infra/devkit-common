@@ -11,6 +11,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/sezznaw/devkit-common/internal/lease"
 	"github.com/sezznaw/devkit-common/metricsx"
 	"github.com/sezznaw/devkit-common/zlog"
 )
@@ -21,18 +22,22 @@ import (
 // at once (or after Wait, see the options). The lock is held for ttl and
 // extended in the background while fn runs, so ttl is "how long the
 // process may be dead before another one takes over", not an upper bound
-// on fn. If the lock is lost (Redis went away, or someone deleted the key)
-// fn's ctx is cancelled and WithLock returns ErrLockLost after fn ends; a
-// handler that cares checks ctx.Err() before the final write. A mutex in
-// the handler locks one replica only, which is why it is not the tool.
+// on fn. If the lock is lost (someone deleted the key, or Redis has not
+// answered this process for so long that the key may have run out and be
+// another replica's by now) fn's ctx is cancelled and WithLock returns
+// ErrLockLost after fn ends; a handler that cares checks ctx.Err() before
+// the final write. A panic in fn gives the lock back and goes on to the
+// caller. A mutex in the handler locks one replica only, which is why it is
+// not the tool.
 //
 // The key is "lock:<service>:<name>", the value a random token, so a slow
 // holder cannot release a lock that moved on to someone else.
 //
 // WithLock 在整个服务的所有副本范围内持锁执行 fn：结算一场比赛、改一个会员的余额、同步一个厂商。
 // 同时只有一个持有者；第二个调用方立刻得到 ErrLocked（或等 Wait 这么久）。锁的 ttl 在 fn 运行
-// 期间后台自动续，所以 ttl 是"进程死掉多久后别人能接手"，不是 fn 的时限。锁丢了（Redis 不可用、
-// key 被人删）fn 的 ctx 会被取消，WithLock 在 fn 结束后返回 ErrLockLost。
+// 期间后台自动续，所以 ttl 是"进程死掉多久后别人能接手"，不是 fn 的时限。锁丢了（key 被人删，或
+// Redis 太久没应答、锁可能已经过期归了别的副本）fn 的 ctx 会被取消，WithLock 在 fn 结束后返回
+// ErrLockLost。fn 里 panic 时锁照样还回去，panic 继续往上传。
 // handler 里的 sync.Mutex 只锁本副本，所以不是这个用途的工具。
 func WithLock(ctx context.Context, rdb *redis.Client, name string, ttl time.Duration, fn func(ctx context.Context) error, opts ...LockOption) error {
 	if rdb == nil {
@@ -51,15 +56,24 @@ func WithLock(ctx context.Context, rdb *redis.Client, name string, ttl time.Dura
 	key := keyOf(rdb, "lock", name)
 	token := randomToken()
 	metricName := metricLabel(name)
+	log := zlog.Ctx(ctx).With(zlog.Str("lock", name))
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	onLost := func(why error) {
+		log.Error("lock lost; cancelling the work", zlog.Err(why))
+		metricsx.Locks.WithLabelValues(metricName, "lost").Inc()
+		cancel(ErrLockLost)
+	}
 	start := time.Now()
 	deadline := start.Add(o.wait)
+	var held *lease.Lease
 	for {
-		ok, err := rdb.SetNX(ctx, key, token, ttl).Result()
-		if err != nil {
+		var err error
+		if held, err = lease.Take(ctx, rdb, key, token, ttl, onLost); err != nil {
 			metricsx.Locks.WithLabelValues(metricName, "error").Inc()
 			return fmt.Errorf("redisx: lock %s: %w", name, err)
 		}
-		if ok {
+		if held != nil {
 			break
 		}
 		if o.wait == 0 || time.Now().After(deadline) {
@@ -72,57 +86,26 @@ func WithLock(ctx context.Context, rdb *redis.Client, name string, ttl time.Dura
 		case <-time.After(o.retryEvery()):
 		}
 	}
+	// Deferred, so that a panic in fn gives the lock back as well: the
+	// framework recovers a handler's panic, the process lives on, and a lock
+	// left to its renewal would be held until the process is restarted.
+	defer func() {
+		if err := held.Release(ctx); err != nil && held.Lost() == nil {
+			log.Warn("lock release failed; it expires by itself", zlog.Err(err))
+		}
+		log.Debug("lock released", zlog.Dur("held", time.Since(start)))
+	}()
 	metricsx.Locks.WithLabelValues(metricName, "acquired").Inc()
 	metricsx.LockWait.WithLabelValues(metricName).Observe(time.Since(start).Seconds())
-	log := zlog.Ctx(ctx).With(zlog.Str("lock", name))
 	log.Debug("lock acquired", zlog.Dur("waited", time.Since(start)))
 
-	runCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	lost := make(chan struct{})
-	stopKeeper := make(chan struct{})
-	keeperDone := make(chan struct{})
-	go func() {
-		defer close(keeperDone)
-		t := time.NewTicker(ttl / 3)
-		defer t.Stop()
-		for {
-			select {
-			case <-stopKeeper:
-				return
-			case <-t.C:
-				res, err := extendScript.Run(context.WithoutCancel(ctx), rdb, []string{key}, token, ttl.Milliseconds()).Int()
-				if err != nil {
-					log.Warn("lock extend failed", zlog.Err(err))
-					continue // Redis hiccup: the key still has time; try again next tick
-				}
-				if res == 0 {
-					log.Error("lock lost: the key is gone or held by someone else; cancelling the work")
-					metricsx.Locks.WithLabelValues(metricName, "lost").Inc()
-					close(lost)
-					cancel(ErrLockLost)
-					return
-				}
-			}
-		}
-	}()
 	err := fn(runCtx)
-	close(stopKeeper)
-	<-keeperDone
-	select {
-	case <-lost:
+	if held.Lost() != nil {
 		if err == nil {
-			err = ErrLockLost
-		} else {
-			err = fmt.Errorf("%w (%v)", ErrLockLost, err)
+			return ErrLockLost
 		}
-		return err
-	default:
+		return fmt.Errorf("%w: %w", ErrLockLost, err)
 	}
-	if _, rerr := releaseScript.Run(context.WithoutCancel(ctx), rdb, []string{key}, token).Result(); rerr != nil && !errors.Is(rerr, redis.Nil) {
-		log.Warn("lock release failed; it expires by itself", zlog.Err(rerr))
-	}
-	log.Debug("lock released", zlog.Dur("held", time.Since(start)))
 	return err
 }
 
@@ -154,9 +137,6 @@ func Wait(d time.Duration) LockOption { return func(o *lockOptions) { o.wait = d
 
 // RetryEvery is the pause between tries while waiting. Default 50ms.
 func RetryEvery(d time.Duration) LockOption { return func(o *lockOptions) { o.retry = d } }
-
-var extendScript = redis.NewScript(`if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pexpire", KEYS[1], ARGV[2]) else return 0 end`)
-var releaseScript = redis.NewScript(`if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`)
 
 func randomToken() string {
 	b := make([]byte, 16)
