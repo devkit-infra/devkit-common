@@ -2,18 +2,20 @@ package kafkax
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
 	"github.com/sezznaw/devkit-common/config"
 	"github.com/sezznaw/devkit-common/metricsx"
@@ -29,12 +31,22 @@ import (
 //
 // Delivery is at least once: a crash after producing but before marking
 // the row sent publishes it again, with the same event id, which is why
-// consumers deduplicate on ev.ID. Order is per key within a topic, as
-// with Publish; rows are relayed in id order.
+// consumers deduplicate on ev.ID. Order is per key within a topic, as with
+// Publish: rows go out in id order, one replica of the service relays at a
+// time, and a row that cannot be sent holds back the later ones of its key.
+//
+// The relay locks no row. It reads what is due and marks what was sent, with
+// a named lock of MySQL (GET_LOCK) around the two, so nothing it does while it
+// waits for Kafka is in the way of a business transaction that queues an event
+// (until v0.84.0 it published inside a transaction that held the rows FOR
+// UPDATE, and with MySQL's default isolation their gap locks made PublishTx
+// wait for Kafka: the coupling the outbox is there to remove).
 //
 // outbox：和数据库变更同属一件事的事件，在变更的事务里写进 outbox 表，进程里的转发器随后
 // 发到 Kafka。要么变更和事件都发生，要么都不发生；两者之间崩溃既不会丢事件，也不会为已
 // 回滚的变更发事件。没有事务的事件仍用 Publish。至少一次投递，event id 不变，消费者按 ev.ID 去重。
+// 同一主题同一个键的事件保持顺序：同一时刻只有一个副本在转发，发不出去的行会挡住同键后面的行。
+// 转发器不锁任何行，等 Kafka 的时候不影响业务事务写 outbox。
 
 // OutboxConfig is the `kafka.outbox` section: the relay that publishes
 // outbox rows. On by default when the service has both Kafka and MySQL.
@@ -51,9 +63,12 @@ type OutboxConfig struct {
 	// Retention is how long sent rows are kept for inspection before the
 	// hourly cleanup deletes them. Default 168h (7 days).
 	Retention config.Duration `yaml:"retention"`
-	// PublishTimeout bounds one row's produce; a row that fails waits
-	// 1s, 2s, 4s... up to 5 minutes before the next try (next_attempt_at),
-	// so one broken topic does not hold the others back. Default 10s.
+	// PublishTimeout is how long the cluster may take to confirm what the
+	// relay sent. When it does not answer the relay pauses, 1s, 2s, 4s... up
+	// to 30s, and the rows stay as they are. A row the cluster refuses (no
+	// such topic, no permission, too large) waits by itself, up to 5 minutes
+	// between tries (next_attempt_at), so that one broken topic does not hold
+	// the others back. Default 10s.
 	PublishTimeout config.Duration `yaml:"publish_timeout"`
 }
 
@@ -171,10 +186,10 @@ func (c *Client) nudge() {
 }
 
 // StartOutbox runs the relay until ctx ends: every round takes up to
-// cfg.Batch unsent rows of this service (FOR UPDATE SKIP LOCKED, so
-// replicas share the work), publishes them, marks them sent; a failed row keeps its attempt
-// count and error and is retried next round. Sent rows older than the
-// retention are deleted hourly. The runtime starts it when the service has
+// cfg.Batch unsent rows of this service in the order they were queued,
+// publishes them and marks them sent. Only one replica of the service relays
+// at a time; the others look again at their next round. Sent rows older than
+// the retention are deleted hourly. The runtime starts it when the service has
 // Kafka and MySQL; StopOutbox waits for the current round.
 func (c *Client) StartOutbox(ctx context.Context, db *gorm.DB, cfg OutboxConfig) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -195,17 +210,31 @@ func (c *Client) StartOutbox(ctx context.Context, db *gorm.DB, cfg OutboxConfig)
 		if n, err := unownedOutboxRows(ctx, db); err == nil && n > 0 {
 			zlog.Warn("outbox holds unsent rows without a service (queued before the service column); no relay sends them: set their service or delete them", zlog.Int("rows", n))
 		}
+		away := 0 // rounds in a row that found the cluster away
 		for {
-			for {
+			for ctx.Err() == nil {
 				n, err := c.relayOnce(ctx, db, cfg.batch())
+				if errors.Is(err, errClusterAway) {
+					away++
+				} else {
+					away = 0
+				}
 				if err != nil && ctx.Err() == nil {
 					zlog.Error("outbox relay round", zlog.Err(err))
 				}
-				if n < cfg.batch() {
+				if err != nil || n < cfg.batch() {
 					break
 				}
 			}
 			c.observeOutbox(ctx, db)
+			if away > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(min(time.Second<<min(away-1, 5), 30*time.Second)):
+				}
+				continue
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -218,7 +247,8 @@ func (c *Client) StartOutbox(ctx context.Context, db *gorm.DB, cfg OutboxConfig)
 	}()
 }
 
-// StopOutbox stops the relay and waits for the round in progress.
+// StopOutbox stops the relay and waits for the round in progress: what the
+// cluster has taken by then is marked sent.
 func (c *Client) StopOutbox() {
 	c.outboxMu.Lock()
 	stop := c.outboxStop
@@ -230,76 +260,244 @@ func (c *Client) StopOutbox() {
 	c.outboxWG.Wait()
 }
 
-// relayOnce publishes one batch inside a transaction that locks the rows it
-// takes; returns how many rows it looked at.
-func (c *Client) relayOnce(ctx context.Context, db *gorm.DB, batch int) (int, error) {
-	n := 0
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var rows []OutboxRow
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-			Where("service = ? AND sent_at IS NULL AND next_attempt_at <= ?", c.service, time.Now()).Order("id").Limit(batch).Find(&rows).Error; err != nil {
+// errClusterAway ends a round in which the cluster did not answer: that says
+// nothing about the rows, and they are left as they are.
+var errClusterAway = errors.New("kafka does not answer; the events stay in the outbox")
+
+// relayOnce publishes one batch, if no other replica of the service is doing
+// so; it returns how many rows it looked at.
+func (c *Client) relayOnce(ctx context.Context, db *gorm.DB, batch int) (n int, err error) {
+	err = db.WithContext(ctx).Connection(func(conn *gorm.DB) error {
+		// A named lock belongs to the connection: it is free again when a
+		// replica dies. Names are the server's, hence the database in it.
+		const name = "CONCAT('outbox:', SHA1(CONCAT(DATABASE(), '/', ?)))"
+		conn = conn.Session(&gorm.Session{NewDB: true})
+		var got, freed sql.NullInt64
+		if err := conn.Raw("SELECT GET_LOCK("+name+", 0)", c.service).Row().Scan(&got); err != nil {
 			return err
 		}
-		n = len(rows)
-		for i := range rows {
-			row := &rows[i]
-			if err := c.produceRow(ctx, row); err != nil {
-				metricsx.KafkaOutboxPublished.WithLabelValues(row.Topic, "error").Inc()
-				msg := err.Error()
-				if len(msg) > 500 {
-					msg = msg[:500]
-				}
-				if e := tx.Model(row).Updates(map[string]any{"attempts": row.Attempts + 1, "last_error": msg, "next_attempt_at": time.Now().Add(backoff(row.Attempts + 1))}).Error; e != nil {
-					return e
-				}
-				zlog.Ctx(ctx).Error("outbox publish failed", zlog.Str("topic", row.Topic), zlog.Str("type", row.EventType), zlog.Str("event_id", row.EventID), zlog.Int("attempts", int64(row.Attempts+1)), zlog.Err(err))
-				continue
-			}
-			now := time.Now()
-			if e := tx.Model(row).Updates(map[string]any{"sent_at": now, "attempts": row.Attempts + 1, "last_error": ""}).Error; e != nil {
-				return e
-			}
-			metricsx.KafkaOutboxPublished.WithLabelValues(row.Topic, "ok").Inc()
+		if got.Int64 != 1 {
+			return nil // another replica is at it
 		}
-		return nil
+		defer func() {
+			// A connection that cannot answer this is broken, and MySQL
+			// frees the lock with it.
+			done, cancel := outcome(ctx)
+			defer cancel()
+			_ = conn.WithContext(done).Raw("SELECT RELEASE_LOCK("+name+")", c.service).Row().Scan(&freed)
+		}()
+		n, err = c.relayBatch(ctx, conn, batch)
+		return err
 	})
 	return n, err
 }
 
-// produceRow sends one row with the same envelope as Publish, under the
-// trace of the request that queued it.
-func (c *Client) produceRow(ctx context.Context, row *OutboxRow) error {
-	ev := Event{ID: row.EventID, Type: row.EventType, TenantID: c.tenant, Time: row.CreatedAt.UnixMilli(), Data: row.Payload}
-	value, err := json.Marshal(ev)
-	if err != nil {
-		return err
+// outcome is the ctx for writing down what became of rows that were sent:
+// it has to be written also when the relay was told to stop meanwhile.
+func outcome(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+}
+
+func (c *Client) relayBatch(ctx context.Context, conn *gorm.DB, batch int) (int, error) {
+	now := time.Now()
+	unsent := func() *gorm.DB {
+		return conn.WithContext(ctx).Model(&OutboxRow{}).Where("service = ? AND sent_at IS NULL", c.service)
 	}
-	pctx := ctx
-	if row.Trace != "" {
-		pctx = otel.GetTextMapPropagator().Extract(ctx, propagation.MapCarrier{"traceparent": row.Trace})
+	// Rows that wait for their next try hold back the later ones of their key.
+	var held []struct {
+		Topic string
+		Key   string `gorm:"column:msg_key"`
 	}
-	rec := &kgo.Record{
-		Topic:   row.Topic,
-		Key:     []byte(row.Key),
-		Value:   value,
-		Context: pctx,
-		Headers: []kgo.RecordHeader{
-			{Key: "content-type", Value: []byte("application/json")},
-			{Key: "event-type", Value: []byte(row.EventType)},
-			{Key: "outbox-id", Value: []byte(fmt.Sprint(row.ID))},
-		},
+	if err := unsent().Where("next_attempt_at > ?", now).Distinct("topic", "msg_key").Limit(1000).Scan(&held).Error; err != nil {
+		return 0, err
 	}
+	q := unsent().Where("next_attempt_at <= ?", now)
+	if len(held) > 0 {
+		keys := make([][]any, len(held))
+		for i, h := range held {
+			keys[i] = []any{h.Topic, h.Key}
+		}
+		q = q.Where("(topic, msg_key) NOT IN ?", keys)
+	}
+	if topics := c.brokenTopics(now); len(topics) > 0 {
+		q = q.Where("topic NOT IN ?", topics)
+	}
+	var rows []OutboxRow
+	if err := q.Order("id").Limit(batch).Find(&rows).Error; err != nil {
+		return 0, err
+	}
+
+	// In waves: the first row of every key together, then the second ones. A
+	// key's next event is not sent before the one in front of it has arrived.
+	for left := rows; len(left) > 0; {
+		var wave, behind []OutboxRow
+		first := map[[2]string]bool{}
+		for _, r := range left {
+			if k := [2]string{r.Topic, r.Key}; !first[k] {
+				first[k] = true
+				wave = append(wave, r)
+			} else {
+				behind = append(behind, r)
+			}
+		}
+		refusedKey, refusedTopic := map[[2]string]bool{}, map[string]bool{}
+		var sent []int64
+		var away error
+		for i, err := range c.produceRows(ctx, wave) {
+			r := &wave[i]
+			if err == nil {
+				sent = append(sent, r.ID)
+				c.mendTopic(r.Topic)
+				metricsx.KafkaOutboxPublished.WithLabelValues(r.Topic, "ok").Inc()
+				continue
+			}
+			metricsx.KafkaOutboxPublished.WithLabelValues(r.Topic, "error").Inc()
+			byTopic := topicRefused(err)
+			if !byTopic && !recordRefused(err) {
+				away = err
+				continue
+			}
+			// The topic's first row stands for all of them.
+			if refusedTopic[r.Topic] {
+				continue
+			}
+			if refusedKey[[2]string{r.Topic, r.Key}] = true; byTopic {
+				refusedTopic[r.Topic] = true
+				c.breakTopic(r.Topic)
+			}
+			if e := c.postpone(ctx, conn, r, err); e != nil {
+				return len(rows), errors.Join(e, markSent(ctx, conn, sent))
+			}
+		}
+		if err := markSent(ctx, conn, sent); err != nil {
+			return len(rows), err
+		}
+		if away != nil {
+			return len(rows), fmt.Errorf("%w: %w", errClusterAway, away)
+		}
+		left = left[:0:0]
+		for _, r := range behind {
+			if !refusedTopic[r.Topic] && !refusedKey[[2]string{r.Topic, r.Key}] {
+				left = append(left, r)
+			}
+		}
+	}
+	return len(rows), nil
+}
+
+func markSent(ctx context.Context, conn *gorm.DB, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	done, cancel := outcome(ctx)
+	defer cancel()
+	return conn.WithContext(done).Model(&OutboxRow{}).Where("id IN ?", ids).
+		Updates(map[string]any{"sent_at": time.Now(), "attempts": gorm.Expr("attempts + 1"), "last_error": ""}).Error
+}
+
+// What the cluster says about one event, and about a topic (it holds for
+// every event of the topic). Anything else is about the cluster itself or the
+// way to it.
+func recordRefused(err error) bool {
+	return oneOf(err, kerr.MessageTooLarge, kerr.RecordListTooLarge, kerr.InvalidRecord, kerr.InvalidTimestamp, kerr.PolicyViolation)
+}
+
+func topicRefused(err error) bool {
+	return oneOf(err, kerr.UnknownTopicOrPartition, kerr.TopicAuthorizationFailed, kerr.InvalidTopicException)
+}
+
+func oneOf(err error, any ...error) bool {
+	return slices.ContainsFunc(any, func(e error) bool { return errors.Is(err, e) })
+}
+
+// postpone keeps a row the cluster refused for a later try.
+func (c *Client) postpone(ctx context.Context, conn *gorm.DB, r *OutboxRow, cause error) error {
+	zlog.Error("outbox publish failed", zlog.Str("topic", r.Topic), zlog.Str("type", r.EventType), zlog.Str("event_id", r.EventID), zlog.Int("attempts", int64(r.Attempts+1)), zlog.Err(cause))
+	done, cancel := outcome(ctx)
+	defer cancel()
+	return conn.WithContext(done).Model(&OutboxRow{}).Where("id = ?", r.ID).
+		Updates(map[string]any{"attempts": r.Attempts + 1, "last_error": clip(cause.Error(), 500), "next_attempt_at": time.Now().Add(backoff(r.Attempts + 1))}).Error
+}
+
+// brokenTopic is a topic the cluster refused: its rows are not tried one by
+// one but not at all until until, or a backlog for a topic that is missing
+// would keep every round of the others waiting.
+type brokenTopic struct {
+	tries int
+	until time.Time
+}
+
+func (c *Client) brokenTopics(now time.Time) []string {
+	c.outboxMu.Lock()
+	defer c.outboxMu.Unlock()
+	var out []string
+	for t, b := range c.outboxBroken {
+		if now.Before(b.until) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (c *Client) breakTopic(t string) {
+	c.outboxMu.Lock()
+	defer c.outboxMu.Unlock()
+	if c.outboxBroken == nil {
+		c.outboxBroken = map[string]brokenTopic{}
+	}
+	b := c.outboxBroken[t]
+	b.tries++
+	b.until = time.Now().Add(backoff(b.tries))
+	c.outboxBroken[t] = b
+}
+
+func (c *Client) mendTopic(t string) {
+	c.outboxMu.Lock()
+	defer c.outboxMu.Unlock()
+	delete(c.outboxBroken, t)
+}
+
+// produceRows sends rows with the same envelope as Publish, each under the
+// trace of the request that queued it, and returns an error or nil for each.
+func (c *Client) produceRows(ctx context.Context, rows []OutboxRow) []error {
 	c.outboxMu.Lock()
 	timeout := c.outboxCfg.publishTimeout()
 	c.outboxMu.Unlock()
-	pctx, cancel := context.WithTimeout(pctx, timeout)
-	defer cancel()
-	rec.Context = pctx
-	if err := c.prod.ProduceSync(pctx, rec).FirstErr(); err != nil {
-		return err
+	errs := make([]error, len(rows))
+	recs, at := make([]*kgo.Record, 0, len(rows)), make([]int, 0, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		value, err := json.Marshal(Event{ID: row.EventID, Type: row.EventType, TenantID: c.tenant, Time: row.CreatedAt.UnixMilli(), Data: row.Payload})
+		if err != nil {
+			errs[i] = fmt.Errorf("%w: %w", kerr.InvalidRecord, err)
+			continue
+		}
+		pctx := ctx
+		if row.Trace != "" {
+			pctx = otel.GetTextMapPropagator().Extract(ctx, propagation.MapCarrier{"traceparent": row.Trace})
+		}
+		recs, at = append(recs, &kgo.Record{
+			Topic:   row.Topic,
+			Key:     []byte(row.Key),
+			Value:   value,
+			Context: pctx,
+			Headers: []kgo.RecordHeader{
+				{Key: "content-type", Value: []byte("application/json")},
+				{Key: "event-type", Value: []byte(row.EventType)},
+				{Key: "outbox-id", Value: []byte(fmt.Sprint(row.ID))},
+			},
+		}), append(at, i)
 	}
-	zlog.Ctx(pctx).Info("event published", zlog.Str("topic", row.Topic), zlog.Str("type", row.EventType), zlog.Str("key", row.Key), zlog.Str("event_id", row.EventID), zlog.Dur("queued", time.Since(row.CreatedAt)))
-	return nil
+	if len(recs) == 0 {
+		return errs
+	}
+	for j, err := range c.produce(timeout, recs...) {
+		row := &rows[at[j]]
+		if errs[at[j]] = err; err == nil {
+			zlog.Ctx(recs[j].Context).Info("event published", zlog.Str("topic", row.Topic), zlog.Str("type", row.EventType), zlog.Str("key", row.Key), zlog.Str("event_id", row.EventID), zlog.Dur("queued", time.Since(row.CreatedAt)))
+		}
+	}
+	return errs
 }
 
 func (c *Client) observeOutbox(ctx context.Context, db *gorm.DB) {
@@ -325,14 +523,23 @@ func unownedOutboxRows(ctx context.Context, db *gorm.DB) (int64, error) {
 	return n, err
 }
 
+// cleanupOutbox deletes the sent rows past the retention, in steps, so that
+// no statement holds many locks for long.
 func (c *Client) cleanupOutbox(ctx context.Context, db *gorm.DB, retention time.Duration) {
-	res := db.WithContext(ctx).Where("sent_at IS NOT NULL AND sent_at < ?", time.Now().Add(-retention)).Limit(10000).Delete(&OutboxRow{})
-	if res.Error != nil {
-		zlog.Error("outbox cleanup", zlog.Err(res.Error))
-		return
+	const step = 10000
+	var deleted int64
+	for before := time.Now().Add(-retention); ctx.Err() == nil; {
+		res := db.WithContext(ctx).Where("sent_at IS NOT NULL AND sent_at < ?", before).Limit(step).Delete(&OutboxRow{})
+		if res.Error != nil {
+			zlog.Error("outbox cleanup", zlog.Err(res.Error))
+			return
+		}
+		if deleted += res.RowsAffected; res.RowsAffected < step {
+			break
+		}
 	}
-	if res.RowsAffected > 0 {
-		zlog.Info("outbox cleanup", zlog.Int("deleted", res.RowsAffected))
+	if deleted > 0 {
+		zlog.Info("outbox cleanup", zlog.Int("deleted", deleted))
 	}
 }
 
@@ -342,5 +549,7 @@ type outboxState struct {
 	outboxNudge chan struct{}
 	outboxStop  context.CancelFunc
 	outboxCfg   OutboxConfig
-	outboxWG    sync.WaitGroup
+	// outboxBroken: topics the cluster refused, by name.
+	outboxBroken map[string]brokenTopic
+	outboxWG     sync.WaitGroup
 }

@@ -29,6 +29,11 @@ import (
 //	--dlq replay <topic>            run the handler of <topic> on every pending message of this service, in this process; mark the ones that succeed done
 //	--dlq replay <topic> <offset>   run it on one (marked done when it is the first pending one of its partition)
 //	--dlq drop <topic>              mark every pending message done without replaying
+//	--dlq drop <topic> <offset>     mark one done, the first pending one of its partition
+//
+// An offset counts within its partition, so in a topic of several partitions
+// it can name several messages: <partition>:<offset> names one, and a bare
+// offset that fits more than one is refused.
 //
 // A replay is the handler of this process executing the original record
 // (key, value, trace headers, plus a replayed-from header) as it would have
@@ -50,7 +55,7 @@ import (
 // 各自只回放自己 park 的记录（consumer 头），跳过别人的。
 func (c *Client) DLQ(ctx context.Context, args []string, w io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: --dlq list | show <topic> <offset> | replay <topic> [<offset>] | drop <topic>")
+		return errors.New("usage: --dlq list | show <topic> <offset> | replay <topic> [<offset>] | drop <topic> [<offset>]   (offset: <offset> or <partition>:<offset>)")
 	}
 	adm := kadm.NewClient(c.prod)
 	group := c.service + "-dlq"
@@ -62,10 +67,13 @@ func (c *Client) DLQ(ctx context.Context, args []string, w io.Writer) error {
 			return nil
 		}
 		total := 0
+		var unread []error
 		for _, t := range topics {
 			recs, err := c.dlqPending(ctx, adm, group, t)
 			if err != nil {
-				return err
+				unread = append(unread, err)
+				fmt.Fprintf(w, "%s: NOT READ: %v\n", t, err)
+				continue
 			}
 			mine, others := 0, 0
 			for _, r := range recs {
@@ -90,6 +98,9 @@ func (c *Client) DLQ(ctx context.Context, args []string, w io.Writer) error {
 			}
 			total += len(recs)
 		}
+		if len(unread) > 0 {
+			return fmt.Errorf("%d of %d dead-letter topics could not be read; the first: %w", len(unread), len(topics), unread[0])
+		}
 		if total == 0 {
 			fmt.Fprintln(w, "no pending dead letters")
 		}
@@ -98,25 +109,20 @@ func (c *Client) DLQ(ctx context.Context, args []string, w io.Writer) error {
 		if len(args) < 3 {
 			return errors.New("usage: --dlq show <topic> <offset>")
 		}
-		off, err := strconv.ParseInt(args[2], 10, 64)
-		if err != nil {
-			return fmt.Errorf("offset %q is not a number", args[2])
-		}
 		recs, err := c.dlqPending(ctx, adm, group, strings.TrimSuffix(args[1], DLQSuffix)+DLQSuffix)
 		if err != nil {
 			return err
 		}
-		for _, r := range recs {
-			if r.Offset == off {
-				fmt.Fprintln(w, summary(r))
-				for _, h := range r.Headers {
-					fmt.Fprintf(w, "  %s: %s\n", h.Key, h.Value)
-				}
-				fmt.Fprintf(w, "  payload: %s\n", r.Value)
-				return nil
-			}
+		r, err := findRecord(recs, args[2])
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("no pending message at offset %d (list shows the pending ones)", off)
+		fmt.Fprintln(w, summary(r))
+		for _, h := range r.Headers {
+			fmt.Fprintf(w, "  %s: %s\n", h.Key, h.Value)
+		}
+		fmt.Fprintf(w, "  payload: %s\n", r.Value)
+		return nil
 	case "replay", "drop":
 		if len(args) < 2 {
 			return fmt.Errorf("usage: --dlq %s <topic> [<offset>]", args[0])
@@ -127,20 +133,28 @@ func (c *Client) DLQ(ctx context.Context, args []string, w io.Writer) error {
 		if h == nil {
 			return fmt.Errorf("this service does not subscribe %s; only its consumer can replay or drop its dead letters", source)
 		}
-		var only *int64
-		if len(args) >= 3 {
-			off, err := strconv.ParseInt(args[2], 10, 64)
-			if err != nil {
-				return fmt.Errorf("offset %q is not a number", args[2])
-			}
-			only = &off
-		}
 		recs, err := c.dlqPending(ctx, adm, group, dlq)
 		if err != nil {
 			return err
 		}
 		if len(recs) == 0 {
 			fmt.Fprintf(w, "%s: nothing pending\n", dlq)
+			return nil
+		}
+		var only *kgo.Record
+		if len(args) >= 3 {
+			if only, err = findRecord(recs, args[2]); err != nil {
+				return err
+			}
+		}
+		if args[0] == "drop" && only != nil {
+			if r := c.pendingBefore(recs, only); r != nil {
+				return fmt.Errorf("offset %d of partition %d is still pending in front of it, and the position moves in order: replay or drop that one first, or drop the whole topic", r.Offset, r.Partition)
+			}
+			if err := c.dlqCommit(ctx, adm, group, dlq, map[int32]int64{only.Partition: only.Offset + 1}); err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "marked done: %s\n", summary(only))
 			return nil
 		}
 		if args[0] == "drop" {
@@ -157,7 +171,7 @@ func (c *Client) DLQ(ctx context.Context, args []string, w io.Writer) error {
 			return nil
 		}
 		if only != nil {
-			return c.replayOne(ctx, adm, group, source, recs, *only, h, w)
+			return c.replayOne(ctx, adm, group, source, recs, only, h, w)
 		}
 		return c.replayAll(ctx, adm, group, source, recs, h, w)
 	default:
@@ -219,31 +233,14 @@ func (c *Client) replayAll(ctx context.Context, adm *kadm.Client, group, source 
 // it is the first pending message of its partition (the position can move
 // past it); otherwise the position is unchanged and a full replay or a drop
 // marks it later.
-func (c *Client) replayOne(ctx context.Context, adm *kadm.Client, group, source string, recs []*kgo.Record, offset int64, h Handler, w io.Writer) error {
-	var rec *kgo.Record
-	for _, r := range recs {
-		if r.Offset == offset {
-			rec = r
-			break
-		}
-	}
-	if rec == nil {
-		return fmt.Errorf("no pending message at offset %d (list shows the pending ones)", offset)
-	}
+func (c *Client) replayOne(ctx context.Context, adm *kadm.Client, group, source string, recs []*kgo.Record, rec *kgo.Record, h Handler, w io.Writer) error {
 	if !c.parkedHere(rec) {
-		return fmt.Errorf("the message at offset %d was parked by %s; that service replays it", offset, consumerOf(rec))
+		return fmt.Errorf("the message at offset %d was parked by %s; that service replays it", rec.Offset, consumerOf(rec))
 	}
 	if err := c.replayRecord(ctx, source, rec, h); err != nil {
 		return fmt.Errorf("still failing, left pending: %s: %w", summary(rec), err)
 	}
-	first := true
-	for _, r := range recs {
-		if r.Partition == rec.Partition && r.Offset < rec.Offset && c.parkedHere(r) {
-			first = false
-			break
-		}
-	}
-	if !first {
+	if c.pendingBefore(recs, rec) != nil {
 		fmt.Fprintf(w, "replayed (handled in this process): %s\n(an earlier message of the partition is still pending, so the position is unchanged: a full replay or a drop marks this one done)\n", summary(rec))
 		return nil
 	}
@@ -252,6 +249,48 @@ func (c *Client) replayOne(ctx context.Context, adm *kadm.Client, group, source 
 	}
 	fmt.Fprintf(w, "replayed (handled in this process) and marked done: %s\n", summary(rec))
 	return nil
+}
+
+// pendingBefore is a message of this service that is pending in front of rec
+// in its partition, nil when rec is the first one.
+func (c *Client) pendingBefore(recs []*kgo.Record, rec *kgo.Record) *kgo.Record {
+	for _, r := range recs {
+		if r.Partition == rec.Partition && r.Offset < rec.Offset && c.parkedHere(r) {
+			return r
+		}
+	}
+	return nil
+}
+
+// findRecord is the pending message that "<offset>" or "<partition>:<offset>"
+// names.
+func findRecord(recs []*kgo.Record, at string) (*kgo.Record, error) {
+	partition, offset, exact := strings.Cut(at, ":")
+	if !exact {
+		partition, offset = "", at
+	}
+	off, err := strconv.ParseInt(offset, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("offset %q is not a number (write <offset> or <partition>:<offset>)", at)
+	}
+	var found []*kgo.Record
+	for _, r := range recs {
+		if r.Offset == off && (!exact || strconv.Itoa(int(r.Partition)) == partition) {
+			found = append(found, r)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return nil, fmt.Errorf("no pending message at %s (list shows the pending ones)", at)
+	case 1:
+		return found[0], nil
+	}
+	names := make([]string, len(found))
+	for i, r := range found {
+		names[i] = fmt.Sprintf("%d:%d", r.Partition, r.Offset)
+	}
+	sort.Strings(names)
+	return nil, fmt.Errorf("offset %d is pending in several partitions; say which: %s", off, strings.Join(names, ", "))
 }
 
 // replayRecord rebuilds the original record from the parked one and runs it
@@ -321,7 +360,17 @@ func (c *Client) dlqTopics() []string {
 func (c *Client) dlqPending(ctx context.Context, adm *kadm.Client, group, dlq string) ([]*kgo.Record, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	starts, err := adm.ListStartOffsets(ctx, dlq)
+	if err == nil {
+		err = starts.Error()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("start offsets of %s: %w", dlq, err)
+	}
 	ends, err := adm.ListEndOffsets(ctx, dlq)
+	if err == nil {
+		err = ends.Error()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("end offsets of %s: %w", dlq, err)
 	}
@@ -332,27 +381,27 @@ func (c *Client) dlqPending(ctx context.Context, adm *kadm.Client, group, dlq st
 		}
 		committed = nil
 	}
-	starts := map[int32]kgo.Offset{}
+	at := map[int32]kgo.Offset{}
 	want := map[int32]int64{}
 	ends.Each(func(o kadm.ListedOffset) {
-		if o.Err != nil {
-			return
-		}
 		from := int64(0)
+		if so, ok := starts.Lookup(dlq, o.Partition); ok {
+			from = so.Offset // what is older has been deleted by the topic's retention
+		}
 		if committed != nil {
-			if co, ok := committed.Lookup(dlq, o.Partition); ok && co.At >= 0 {
+			if co, ok := committed.Lookup(dlq, o.Partition); ok && co.At > from {
 				from = co.At
 			}
 		}
 		if from < o.Offset {
-			starts[o.Partition] = kgo.NewOffset().At(from)
+			at[o.Partition] = kgo.NewOffset().At(from)
 			want[o.Partition] = o.Offset
 		}
 	})
-	if len(starts) == 0 {
+	if len(at) == 0 {
 		return nil, nil
 	}
-	cl, err := kgo.NewClient(append(c.baseOpts(), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{dlq: starts}))...)
+	cl, err := kgo.NewClient(append(c.baseOpts(), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{dlq: at}))...)
 	if err != nil {
 		return nil, err
 	}
@@ -360,11 +409,10 @@ func (c *Client) dlqPending(ctx context.Context, adm *kadm.Client, group, dlq st
 	var out []*kgo.Record
 	done := map[int32]bool{}
 	for len(done) < len(want) {
-		fctx, fcancel := context.WithTimeout(ctx, 3*time.Second)
-		fetches := cl.PollFetches(fctx)
-		fcancel()
+		fetches := cl.PollFetches(ctx)
 		if ctx.Err() != nil {
-			break
+			// An incomplete list looks like a complete one to whoever reads it.
+			return nil, fmt.Errorf("read %s: %d of %d partitions with pending messages did not answer in time, try again", dlq, len(want)-len(done), len(want))
 		}
 		fetches.EachRecord(func(r *kgo.Record) {
 			if r.Offset < want[r.Partition] {
@@ -374,8 +422,8 @@ func (c *Client) dlqPending(ctx context.Context, adm *kadm.Client, group, dlq st
 				done[r.Partition] = true
 			}
 		})
-		if fetches.Empty() {
-			break // nothing more arrives: the partitions are read
+		if err := fetches.Err(); err != nil {
+			return nil, fmt.Errorf("read %s: %w", dlq, err)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp.Before(out[j].Timestamp) })

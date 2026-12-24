@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel"
@@ -18,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
+	"github.com/sezznaw/devkit-common/config"
 	"github.com/sezznaw/devkit-common/zlog/zlogtest"
 )
 
@@ -185,5 +187,164 @@ func TestCloseStopsConsumers(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Close hangs")
+	}
+}
+
+func TestPublishTimesOutWhileClusterIsDown(t *testing.T) {
+	zlogtest.Discard(t)
+	cl, err := kfake.NewCluster(kfake.SeedTopics(-1, "events.bet"), kfake.NumBrokers(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Enabled: true, PublishTimeout: config.Duration(time.Second)}
+	c, err := Open(context.Background(), Target{Brokers: cl.ListenAddrs()}, cfg, "bet", "tenant_a")
+	if err != nil {
+		cl.Close()
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Publish(context.Background(), "events.bet", "1", "bet.placed", map[string]int{"n": 1}); err != nil {
+		cl.Close()
+		t.Fatal(err)
+	}
+	cl.Close()
+
+	begin := time.Now()
+	err = c.Publish(context.Background(), "events.bet", "1", "bet.placed", map[string]int{"n": 2})
+	if !errors.Is(err, ErrPublishTimeout) {
+		t.Fatalf("Publish err = %v, want ErrPublishTimeout", err)
+	}
+	if took := time.Since(begin); took > 3*time.Second {
+		t.Fatalf("Publish took %s during outage", took)
+	}
+}
+
+func TestStartRefusesMissingDLQOutsideLocal(t *testing.T) {
+	zlogtest.Discard(t)
+	t.Setenv("APP_ENV", "prod")
+	cl := cluster(t, "events.pay")
+	c, err := Open(context.Background(), Target{Brokers: cl.ListenAddrs()}, Config{Enabled: true}, "pay", "tenant_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Subscribe("events.pay", func(ctx context.Context, ev *Event) error { return nil })
+	if err := c.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "events.pay.dlq") {
+		t.Fatalf("Start without dlq topic in prod: %v", err)
+	}
+}
+
+func TestEventIsKeptWhenDLQCannotBeWritten(t *testing.T) {
+	zlogtest.Discard(t)
+	cl := cluster(t, "events.pay") // no events.pay.dlq
+	target := Target{Brokers: cl.ListenAddrs()}
+	cfg := Config{Enabled: true, MaxRetries: 1, PublishTimeout: config.Duration(time.Second)}
+	c, err := Open(context.Background(), target, cfg, "wallet", "tenant_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	c.Subscribe("events.pay", func(ctx context.Context, ev *Event) error {
+		attempts.Add(1)
+		return errors.New("database is down")
+	})
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Publish(context.Background(), "events.pay", "42", "deposit.paid", map[string]int{"amount": 100}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "at least two delivery polls", func() bool { return attempts.Load() >= 2 })
+
+	adm := kadm.NewClient(c.prod)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	offs, err := adm.FetchOffsets(ctx, "wallet")
+	if err == nil {
+		offs.Each(func(o kadm.OffsetResponse) {
+			if o.Topic == "events.pay" && o.At > 0 {
+				t.Fatalf("offset %d was committed although park failed", o.At)
+			}
+		})
+	}
+	_ = c.Close()
+
+	// Once the consumer restarts with a working handler, the event is still there.
+	c2, err := Open(context.Background(), target, cfg, "wallet", "tenant_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	var handled atomic.Int32
+	c2.Subscribe("events.pay", func(ctx context.Context, ev *Event) error {
+		handled.Add(1)
+		return nil
+	})
+	if err := c2.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "redelivery after restart", func() bool { return handled.Load() == 1 })
+}
+
+func TestCloseCancelsAndReleasesStuckHandler(t *testing.T) {
+	zlogtest.Discard(t)
+	oldStop, oldAbort := stopGrace, abortGrace
+	stopGrace, abortGrace = 150*time.Millisecond, 150*time.Millisecond
+	t.Cleanup(func() { stopGrace, abortGrace = oldStop, oldAbort })
+
+	cl, err := kfake.NewCluster(kfake.SeedTopics(1, "events.slow", "events.slow.dlq"), kfake.NumBrokers(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	c, err := Open(context.Background(), Target{Brokers: cl.ListenAddrs()}, Config{Enabled: true}, "slow", "tenant_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	var hasDeadline atomic.Bool
+	var stopCause atomic.Value
+	c.Subscribe("events.slow", func(ctx context.Context, ev *Event) error {
+		_, ok := ctx.Deadline()
+		hasDeadline.Store(ok)
+		close(started)
+		<-ctx.Done()
+		stopCause.Store(context.Cause(ctx))
+		<-release // even a handler that ignores cancellation cannot hang Close
+		return ctx.Err()
+	})
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Publish(context.Background(), "events.slow", "1", "slow.made", map[string]int{"n": 1}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "handler start", func() bool {
+		select {
+		case <-started:
+			return true
+		default:
+			return false
+		}
+	})
+
+	done := make(chan struct{})
+	begin := time.Now()
+	go func() { _ = c.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung on a handler that did not return")
+	}
+	if !hasDeadline.Load() {
+		t.Fatal("handler ctx had no deadline")
+	}
+	if cause, _ := stopCause.Load().(error); !errors.Is(cause, ErrStopping) {
+		t.Fatalf("handler ctx cause = %v, want ErrStopping", cause)
+	}
+	if took := time.Since(begin); took > 5*time.Second {
+		t.Fatalf("Close took %s", took)
 	}
 }

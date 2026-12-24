@@ -169,3 +169,74 @@ func TestDLQTool(t *testing.T) {
 		t.Fatalf("replay of an unsubscribed topic: %v", err)
 	}
 }
+
+func TestDLQDropSinglePartitionOffsetAndMissingTopic(t *testing.T) {
+	zlogtest.Discard(t)
+	cl := cluster(t, "events.order", "events.order.dlq") // 10 partitions
+	cfg := Config{Enabled: true, Brokers: cl.ListenAddrs(), MaxRetries: 1}
+	c, err := Open(context.Background(), cfg.Static(), cfg, "order", "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Subscribe("events.order", func(ctx context.Context, ev *Event) error { return errors.New("bug") })
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, k := range []string{"A1", "B2", "C3", "D4", "E5", "F6"} {
+		if err := c.Publish(ctx, "events.order", k, "order.placed", map[string]any{"no": k}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	waitFor(t, "6 parked records", func() bool {
+		out.Reset()
+		_ = c.DLQ(ctx, []string{"list"}, &out)
+		return strings.Contains(out.String(), "events.order.dlq: 6 pending")
+	})
+
+	// Pick one partition that has offset 0 and test ambiguous vs <partition>:0 drop.
+	var targetPart string
+	zeroCount := 0
+	for _, line := range strings.Split(out.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "offset=0 ") {
+			zeroCount++
+			for _, f := range strings.Fields(line) {
+				if p, ok := strings.CutPrefix(f, "partition="); ok && targetPart == "" {
+					targetPart = p
+				}
+			}
+		}
+	}
+	if zeroCount > 1 {
+		out.Reset()
+		if err := c.DLQ(ctx, []string{"drop", "events.order", "0"}, &out); err == nil || !strings.Contains(err.Error(), "several partitions") {
+			t.Fatalf("ambiguous bare offset 0 should be refused, got err=%v out=%q", err, out.String())
+		}
+	}
+	out.Reset()
+	if err := c.DLQ(ctx, []string{"drop", "events.order", targetPart + ":0"}, &out); err != nil {
+		t.Fatalf("drop %s:0 failed: %v", targetPart, err)
+	}
+	out.Reset()
+	if err := c.DLQ(ctx, []string{"list"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "events.order.dlq: 5 pending") {
+		t.Fatalf("want 5 pending after dropping one record, got:\n%s", out.String())
+	}
+
+	// Missing DLQ topic is reported as an error by list, never "0 pending".
+	cMissing, err := Open(ctx, cfg.Static(), cfg, "missing", "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cMissing.Close()
+	cMissing.Subscribe("events.nowhere", func(ctx context.Context, ev *Event) error { return nil })
+	out.Reset()
+	if err := cMissing.DLQ(ctx, []string{"list"}, &out); err == nil {
+		t.Fatalf("list on missing DLQ topic succeeded: %q", out.String())
+	}
+}

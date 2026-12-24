@@ -14,12 +14,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/sasl/scram"
 	"github.com/twmb/franz-go/plugin/kotel"
@@ -46,6 +48,15 @@ type Config struct {
 	// MaxRetries is how often a failing handler is retried before the message
 	// goes to <topic>.dlq. Default 3.
 	MaxRetries int `yaml:"max_retries"`
+
+	// HandlerTimeout ends the ctx of one run of an event handler. Default 5m:
+	// not a service level, only an end to a call that never returns, which
+	// would hold up its topic without a word.
+	HandlerTimeout config.Duration `yaml:"handler_timeout"`
+
+	// PublishTimeout is how long Publish waits for the cluster to confirm an
+	// event before it gives up with ErrPublishTimeout. Default 10s.
+	PublishTimeout config.Duration `yaml:"publish_timeout"`
 
 	// Outbox: the relay that publishes what PublishTx queued in the
 	// database (events written in the same transaction as the change). On
@@ -95,6 +106,15 @@ const (
 
 	defaultRetries = 3
 
+	defaultHandlerTimeout = 5 * time.Minute
+	defaultPublishTimeout = 10 * time.Second
+
+	// pollRecords is how many records one poll takes. They are handled one
+	// after the other while a rebalance waits, so this bounds how long a
+	// rolling deploy waits for a consumer whose handler is slow or failing,
+	// before the group goes on without it and hands its records to another.
+	pollRecords = 10
+
 	defaultInFlightTTL = 60 * time.Second
 	// claimPoll is how often a consumer looks again at an event another
 	// consumer has in flight.
@@ -105,6 +125,22 @@ const (
 // renewed every third of it, and one slow Redis round trip must not lose
 // it. A variable for the tests.
 var minInFlightTTL = 5 * time.Second
+
+// How long StopConsumers waits, variables for the tests: for the handlers in
+// hand to finish, and, once their ctx has been ended, for them to return.
+var (
+	stopGrace  = 5 * time.Second
+	abortGrace = 2 * time.Second
+)
+
+// ErrStopping is the cause of a handler's ended ctx when the service stops
+// and the handler has not finished within a few seconds. The event is
+// delivered again.
+var ErrStopping = errors.New("kafkax: the service is stopping")
+
+// ErrPublishTimeout: the cluster did not confirm the event in time. That is
+// not a "no": the event may have arrived, or still arrive.
+var ErrPublishTimeout = errors.New("kafkax: the cluster did not confirm the event in time (kafka.publish_timeout); it may have arrived all the same")
 
 func (c Config) SourceName() string {
 	if s := strings.TrimSpace(c.Source); s != "" {
@@ -119,6 +155,9 @@ func (c Config) RoleName() string {
 	}
 	return RoleTenant
 }
+
+func (c Config) handlerTimeout() time.Duration { return c.HandlerTimeout.Or(defaultHandlerTimeout) }
+func (c Config) publishTimeout() time.Duration { return c.PublishTimeout.Or(defaultPublishTimeout) }
 
 func (c Config) retries() int {
 	if c.MaxRetries > 0 {
@@ -141,6 +180,12 @@ func (c Config) Validate() error {
 	case RoleTenant, RolePlatform:
 	default:
 		return fmt.Errorf("kafkax: kafka.role is %q; it must be %s or %s", c.Role, RoleTenant, RolePlatform)
+	}
+	if c.PublishTimeout != 0 && time.Duration(c.PublishTimeout) < time.Second {
+		return fmt.Errorf("kafkax: kafka.publish_timeout must be at least 1s")
+	}
+	if c.HandlerTimeout < 0 {
+		return fmt.Errorf("kafkax: kafka.handler_timeout cannot be negative")
 	}
 	return nil
 }
@@ -186,7 +231,9 @@ type Event struct {
 func (e *Event) Decode(v any) error { return json.Unmarshal(e.Data, v) }
 
 // Handler processes one event. An error means "retry, then park": the
-// framework retries it, then sends the message to <topic>.dlq.
+// framework retries it, then sends the message to <topic>.dlq. Its ctx ends
+// after kafka.handler_timeout, and when the service stops while the handler
+// is taking long (cause ErrStopping).
 type Handler func(ctx context.Context, ev *Event) error
 
 // Client is a producer and the consumers of a service.
@@ -204,6 +251,12 @@ type Client struct {
 	cons []*kgo.Client
 	stop context.CancelFunc
 	wg   sync.WaitGroup
+
+	polling context.Context // of the consumers, ended by stop
+	// aborted ends the ctx of the handlers that are still running when the
+	// consumers have been told to stop and the grace for finishing is over.
+	aborted context.Context
+	abort   context.CancelFunc
 
 	dedupe   *redis.Client // nil: no consumer-side dedupe
 	instance string        // this process, in the value of the claims it holds
@@ -399,6 +452,7 @@ func (c *Client) release(ctx context.Context, cl *claim) {
 type subscription struct {
 	topic   string
 	handler Handler
+	running bool // has its consumer (Start)
 }
 
 // Open connects the producer and checks the cluster answers. service names
@@ -411,9 +465,18 @@ func Open(ctx context.Context, t Target, cfg Config, service, tenant string) (*C
 	hooks := kotel.NewKotel(kotel.WithTracer(tracer)).Hooks()
 	hooks = append(hooks, metricsHook{})
 	c := &Client{cfg: cfg, target: t, service: service, tenant: tenant, tracer: tracer, hooks: hooks, instance: uuid.NewString()}
+	c.aborted, c.abort = context.WithCancel(context.Background())
 	prod, err := kgo.NewClient(append(c.baseOpts(),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.ProducerBatchCompression(kgo.SnappyCompression(), kgo.NoCompression()),
+		// franz-go retries for ever unless told otherwise, and by default a
+		// record that was in a request cannot be given up at all, because the
+		// broker may have it. Consumers know a repeated event by its id; what
+		// they cannot make up for is a service whose handlers all wait here.
+		kgo.RecordDeliveryTimeout(max(cfg.publishTimeout(), time.Second)),
+		kgo.RecordRetries(5),
+		kgo.UnknownTopicRetries(1),
+		kgo.AllowIdempotentProduceCancellation(),
 	)...)
 	if err != nil {
 		return nil, fmt.Errorf("kafkax: client: %w", err)
@@ -446,10 +509,53 @@ func (c *Client) baseOpts() []kgo.Opt {
 	return opts
 }
 
+// produce sends records and waits for the answers, no longer than timeout
+// (and no longer than each record's own Context). franz-go looks at a record's
+// deadline only between requests, so a connection that hangs is not waited for
+// either: what has no answer by then has failed with ErrPublishTimeout.
+func (c *Client) produce(timeout time.Duration, recs ...*kgo.Record) []error {
+	answers := make(chan kgo.ProduceResults, 1)
+	cancels := make([]context.CancelFunc, len(recs))
+	for i, r := range recs {
+		r.Context, cancels[i] = context.WithTimeout(r.Context, timeout)
+	}
+	go func() {
+		res := c.prod.ProduceSync(context.Background(), recs...)
+		for _, cancel := range cancels {
+			cancel()
+		}
+		answers <- res
+	}()
+	errs := make([]error, len(recs))
+	slack := min(max(timeout/2, 100*time.Millisecond), time.Second)
+	late := time.NewTimer(timeout + slack)
+	defer late.Stop()
+	select {
+	case res := <-answers:
+		at := make(map[*kgo.Record]int, len(recs)) // results come in the order of the answers
+		for i, r := range recs {
+			at[r] = i
+		}
+		for _, r := range res {
+			if r.Err != nil && (errors.Is(r.Err, context.DeadlineExceeded) || errors.Is(r.Err, kgo.ErrRecordTimeout)) {
+				r.Err = fmt.Errorf("%w: %w", ErrPublishTimeout, r.Err)
+			}
+			errs[at[r.Record]] = r.Err
+		}
+	case <-late.C:
+		for i := range errs {
+			errs[i] = ErrPublishTimeout
+		}
+	}
+	return errs
+}
+
 // Publish sends one event: data wrapped in the envelope (a new id, the
 // type, the tenant, now), the key deciding the partition (the entity's id,
 // so its events stay in order), the trace of ctx in the headers. It returns
-// when the cluster has acknowledged the write.
+// when the cluster has acknowledged the write, or with ErrPublishTimeout after
+// kafka.publish_timeout. An event that must not be lost when the cluster is
+// away goes through PublishTx.
 func (c *Client) Publish(ctx context.Context, topic, key, eventType string, data any) error {
 	payload, err := json.Marshal(data)
 	if err != nil {
@@ -471,7 +577,7 @@ func (c *Client) Publish(ctx context.Context, topic, key, eventType string, data
 		},
 	}
 	start := time.Now()
-	if err := c.prod.ProduceSync(ctx, rec).FirstErr(); err != nil {
+	if err := c.produce(c.cfg.publishTimeout(), rec)[0]; err != nil {
 		metricsx.KafkaEventsPublished.WithLabelValues(topic, "error").Inc()
 		zlog.Ctx(ctx).Error("event not published", zlog.Str("topic", topic), zlog.Str("type", eventType), zlog.Str("key", key), zlog.Err(err))
 		return fmt.Errorf("kafkax: publish %s to %s: %w", eventType, topic, err)
@@ -491,15 +597,37 @@ func (c *Client) Subscribe(topic string, h Handler) {
 }
 
 // Start begins consuming every subscribed topic, one consumer per topic, in
-// the background; Close stops them.
+// the background; Close stops them. Outside a developer's machine it refuses
+// a topic whose <topic>.dlq is not there: an event whose handler keeps failing
+// has to go somewhere, and without that topic it holds up its partition.
 func (c *Client) Start(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.subs) == 0 {
 		return nil
 	}
-	ctx, c.stop = context.WithCancel(ctx)
+	seen := map[string]bool{}
 	for _, s := range c.subs {
+		if seen[s.topic] {
+			return fmt.Errorf("kafkax: two handlers subscribe to %s: they would share its partitions, and each would miss the other's events", s.topic)
+		}
+		seen[s.topic] = true
+	}
+	if err := c.checkDLQs(ctx); err != nil {
+		if !config.IsLocal() {
+			return err
+		}
+		zlog.Warn("an event whose handler keeps failing will hold up its topic", zlog.Err(err))
+	}
+	if c.stop == nil {
+		ctx, c.stop = context.WithCancel(ctx)
+		c.polling = ctx
+	}
+	for i := range c.subs {
+		s := &c.subs[i]
+		if s.running {
+			continue
+		}
 		cl, err := kgo.NewClient(append(c.baseOpts(),
 			kgo.ConsumerGroup(c.service),
 			kgo.ConsumeTopics(s.topic),
@@ -511,10 +639,37 @@ func (c *Client) Start(ctx context.Context) error {
 			c.stop()
 			return fmt.Errorf("kafkax: consumer of %s: %w", s.topic, err)
 		}
+		s.running = true
 		c.cons = append(c.cons, cl)
 		c.wg.Add(1)
-		go c.consume(ctx, cl, s)
+		go c.consume(c.polling, cl, *s)
 		zlog.Info("consuming", zlog.Str("topic", s.topic), zlog.Str("group", c.service))
+	}
+	return nil
+}
+
+// checkDLQs asks the cluster for the dead-letter topic of every subscription.
+func (c *Client) checkDLQs(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var want []string
+	for _, s := range c.subs {
+		want = append(want, s.topic+DLQSuffix)
+	}
+	have, err := kadm.NewClient(c.prod).ListTopics(ctx, want...)
+	if err != nil {
+		return fmt.Errorf("kafkax: look up the dead-letter topics: %w", err)
+	}
+	var missing []string
+	for _, t := range want {
+		if d, ok := have[t]; !ok {
+			missing = append(missing, t)
+		} else if d.Err != nil {
+			missing = append(missing, fmt.Sprintf("%s (%v)", t, d.Err))
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("kafkax: no dead-letter topic %s: create it, and give this service's account write access to it; an event whose handler keeps failing goes there", strings.Join(missing, ", "))
 	}
 	return nil
 }
@@ -524,24 +679,29 @@ func (c *Client) consume(ctx context.Context, cl *kgo.Client, s subscription) {
 	// BlockRebalanceOnPoll: a rebalance (and Close) waits until the records
 	// of the last poll are processed; on the way out, let it through.
 	defer cl.AllowRebalance()
+	stuck := 0 // polls in a row that met an event it could neither handle nor park
 	for {
-		fetches := cl.PollFetches(ctx)
+		fetches := cl.PollRecords(ctx, pollRecords)
 		if fetches.IsClientClosed() || ctx.Err() != nil {
 			return
 		}
 		fetches.EachError(func(topic string, p int32, err error) {
 			zlog.Error("fetch failed", zlog.Str("topic", topic), zlog.Int("partition", p), zlog.Err(err))
 		})
+		var done []*kgo.Record
+		again := map[int32]kgo.EpochOffset{} // partition -> the event it stopped at
 		fetches.EachRecord(func(r *kgo.Record) {
-			// Stopping: the rest of this poll is left for redelivery. No
-			// offset of it is committed any more (the commit below is not
-			// sent on a cancelled context), and a record that was left
-			// while it waited for another consumer's claim must not be
-			// overtaken by the ones behind it in its partition.
-			if ctx.Err() != nil {
+			// Stopping: the rest of this poll is left for redelivery. A
+			// record behind one that was left stays too, or it would
+			// overtake it in its partition.
+			if _, stopped := again[r.Partition]; stopped || ctx.Err() != nil {
 				return
 			}
-			c.handle(ctx, r, s.handler)
+			if c.handle(ctx, r, s.handler) {
+				done = append(done, r)
+			} else {
+				again[r.Partition] = kgo.EpochOffset{Epoch: r.LeaderEpoch, Offset: r.Offset}
+			}
 		})
 		// lag: how far behind the end of each partition this poll left us
 		// (the largest partition's figure is the topic's gauge)
@@ -556,26 +716,61 @@ func (c *Client) consume(ctx context.Context, cl *kgo.Client, s subscription) {
 		if !fetches.Empty() {
 			metricsx.KafkaConsumerLag.WithLabelValues(s.topic).Set(float64(lag))
 		}
-		if err := cl.CommitUncommittedOffsets(ctx); err != nil && ctx.Err() == nil {
-			zlog.Error("commit failed", zlog.Str("topic", s.topic), zlog.Err(err))
+		if len(done) > 0 {
+			// What is done is committed, also when the service is stopping,
+			// and nothing else.
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if err := cl.CommitRecords(cctx, done...); err != nil {
+				zlog.Error("commit failed", zlog.Str("topic", s.topic), zlog.Err(err))
+			}
+			cancel()
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		if len(again) == 0 {
+			stuck = 0
+			cl.AllowRebalance()
+			continue
+		}
+		// Back to the event that could not be parked: the next poll brings it
+		// again. Before AllowRebalance, while the partition is still ours.
+		cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{s.topic: again})
 		cl.AllowRebalance()
+		wait := time.Second << min(stuck, 5)
+		stuck++
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
 }
 
-// handle is what the consumer does with one record: process it, and park
-// it in the DLQ when it keeps failing. It never panics out and never blocks
-// the partition forever: the worst case is a message in the DLQ and an
-// error record. A shutdown in the middle parks nothing: the record is
-// redelivered.
-func (c *Client) handle(ctx context.Context, r *kgo.Record, h Handler) {
+// handle is what the consumer does with one record: process it, and park it
+// in the DLQ when it keeps failing. It says whether the record is done with,
+// so that its offset may be committed. It is not when the service is stopping
+// (the record is redelivered), and not when it could neither be handled nor
+// parked: such an event holds up its partition, with an error record at every
+// try, until one of the two works. Going on without it would lose it.
+func (c *Client) handle(ctx context.Context, r *kgo.Record, h Handler) bool {
 	err := c.process(ctx, r, h)
-	if err == nil || ctx.Err() != nil {
-		return
+	if err == nil {
+		return true
 	}
-	zlog.Ctx(ctx).Error("event parked in dlq", zlog.Str("topic", r.Topic), zlog.Str("key", string(r.Key)), zlog.Int("partition", r.Partition), zlog.Int("offset", r.Offset), zlog.Err(err))
+	if ctx.Err() != nil {
+		return false
+	}
+	where := []zlog.Field{zlog.Str("topic", r.Topic), zlog.Str("key", string(r.Key)), zlog.Int("partition", r.Partition), zlog.Int("offset", r.Offset)}
+	if perr := c.park(ctx, r, err); perr != nil {
+		metricsx.KafkaEventsHandled.WithLabelValues(r.Topic, "park_failed").Inc()
+		zlog.Error("event neither handled nor parked; its partition waits here until one of the two works",
+			append(where, zlog.Str("dlq", r.Topic+DLQSuffix), zlog.Str("dlq_err", perr.Error()), zlog.Err(err))...)
+		return false
+	}
 	metricsx.KafkaEventsHandled.WithLabelValues(r.Topic, "dlq").Inc()
-	c.park(ctx, r, err)
+	zlog.Error("event parked in dlq", append(where, zlog.Err(err))...)
+	return true
 }
 
 // process runs one record through the handler the way consumption does: a
@@ -612,19 +807,27 @@ func (c *Client) process(ctx context.Context, r *kgo.Record, h Handler) error {
 	}
 
 	for attempt := 1; attempt <= c.cfg.retries(); attempt++ {
-		if err = safely(ctx, h, ev); err == nil {
+		if err = c.run(ctx, h, ev); err == nil {
 			c.confirm(ctx, claimed, log) // only now: a consumer killed before this line leaves a claim that runs out
 			metricsx.KafkaEventsHandled.WithLabelValues(r.Topic, "ok").Inc()
 			log.Info("event handled", zlog.Int("attempt", attempt), zlog.Dur("latency", time.Since(start)))
 			return nil
 		}
-		if ctx.Err() != nil {
-			c.release(ctx, claimed) // shutting down: the event is redelivered and must run
+		if stopping.Err() != nil {
+			c.release(ctx, claimed) // the event is redelivered and must run
 			return err
 		}
 		metricsx.KafkaEventsHandled.WithLabelValues(r.Topic, "retried").Inc()
 		log.Warn("handler failed", zlog.Int("attempt", attempt), zlog.Err(err))
-		time.Sleep(time.Duration(attempt) * 200 * time.Millisecond)
+		if attempt == c.cfg.retries() {
+			break
+		}
+		select {
+		case <-stopping.Done():
+			c.release(ctx, claimed)
+			return err
+		case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+		}
 	}
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
@@ -633,7 +836,14 @@ func (c *Client) process(ctx context.Context, r *kgo.Record, h Handler) error {
 	return err
 }
 
-func safely(ctx context.Context, h Handler, ev *Event) (err error) {
+// run is one run of the handler: its ctx ends after kafka.handler_timeout and
+// when StopConsumers has waited long enough, and a panic is an error.
+func (c *Client) run(ctx context.Context, h Handler, ev *Event) (err error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer context.AfterFunc(c.aborted, func() { cancel(ErrStopping) })()
+	ctx, done := context.WithTimeoutCause(ctx, c.cfg.handlerTimeout(), fmt.Errorf("the handler ran for %s (kafka.handler_timeout): %w", c.cfg.handlerTimeout(), context.DeadlineExceeded))
+	defer done()
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("handler panicked: %v", p)
@@ -643,41 +853,81 @@ func safely(ctx context.Context, h Handler, ev *Event) (err error) {
 }
 
 // park copies the record to <topic>.dlq with the error in a header.
-func (c *Client) park(ctx context.Context, r *kgo.Record, cause error) {
-	dlq := &kgo.Record{
+func (c *Client) park(ctx context.Context, r *kgo.Record, cause error) error {
+	return c.produce(c.cfg.publishTimeout(), &kgo.Record{
 		Topic:   r.Topic + DLQSuffix,
 		Key:     r.Key,
 		Value:   r.Value,
 		Context: ctx,
-		Headers: append(r.Headers,
-			kgo.RecordHeader{Key: "error", Value: []byte(cause.Error())},
+		Headers: append(slices.Clip(r.Headers),
+			kgo.RecordHeader{Key: "error", Value: []byte(clip(cause.Error(), maxErrorHeader))},
 			kgo.RecordHeader{Key: "source-topic", Value: []byte(r.Topic)},
 			kgo.RecordHeader{Key: "consumer", Value: []byte(c.service)}),
-	}
-	if err := c.prod.ProduceSync(ctx, dlq).FirstErr(); err != nil {
-		zlog.Ctx(ctx).Error("cannot park event in dlq; it is lost", zlog.Str("topic", r.Topic), zlog.Str("key", string(r.Key)), zlog.Err(err))
-	}
+	})[0]
 }
 
-// Close stops the consumers (waiting for the message in hand) and closes
-// the producer.
-func (c *Client) Close() error {
+// maxErrorHeader keeps the error of a parked event from being what makes it
+// too large for the dead-letter topic.
+const maxErrorHeader = 1000
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
+}
+
+// StopConsumers stops polling and waits for the handlers in hand: they get a
+// few seconds to finish, then their ctx ends (cause ErrStopping), and one that
+// does not return even then is left behind, its event for the next consumer.
+// The producer stays open. Safe to call more than once.
+func (c *Client) StopConsumers() {
 	c.mu.Lock()
 	stop, cons := c.stop, c.cons
+	c.cons = nil
 	c.mu.Unlock()
-	if stop != nil {
-		stop()
+	if stop == nil {
+		return
 	}
+	stop()
 	done := make(chan struct{})
 	go func() { c.wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(15 * time.Second):
-		zlog.Warn("kafka consumers did not stop in time")
+	within := func(d time.Duration) bool {
+		select {
+		case <-done:
+			return true
+		case <-time.After(d):
+			return false
+		}
 	}
+	if !within(stopGrace) {
+		c.abort()
+		if !within(abortGrace) {
+			zlog.Warn("a kafka handler does not return although its ctx has ended; stopping without it, its event is delivered again")
+		}
+	}
+	// Leaving the group hands the partitions on at once. Not Close: with
+	// BlockRebalanceOnPoll it waits for the handler that does not return.
+	var leaving sync.WaitGroup
 	for _, cl := range cons {
-		cl.Close()
+		leaving.Add(1)
+		go func() {
+			defer leaving.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			cl.AllowRebalance()
+			if err := cl.LeaveGroupContext(ctx); err != nil {
+				zlog.Warn("kafka consumer could not leave its group; the group notices by itself", zlog.Err(err))
+			}
+			cl.CloseAllowingRebalance()
+		}()
 	}
+	leaving.Wait()
+}
+
+// Close stops the consumers (StopConsumers) and closes the producer.
+func (c *Client) Close() error {
+	c.StopConsumers()
 	if c.prod != nil {
 		c.prod.Close()
 	}
