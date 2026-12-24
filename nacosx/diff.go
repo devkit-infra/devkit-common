@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -129,7 +130,21 @@ func (s settings) MarshalJSON() ([]byte, error) {
 
 // secretWords mark a key whose value stays out of the log. Better one value
 // too many hidden than a password in a log collector.
-var secretWords = []string{"password", "passwd", "pwd", "secret", "token", "credential", "private", "apikey", "accesskey", "signature"}
+var secretWords = []string{
+	"password", "passwd", "passphrase", "pwd", "secret", "token", "credential",
+	"private", "apikey", "accesskey", "signature", "webhook", "cookie", "dsn", "hmac", "keypem",
+}
+
+// secretLeaves match exact leaf words (or _ / - / camelCase suffixes) so short
+// words like "pass", "ak", "sk", "pin", "otp" do not hide "bypass" or "hotkeys".
+var secretLeaves = []string{
+	"key", "keys", "pass", "ak", "sk", "auth", "authorization", "salt", "seed", "pem", "pin", "otp", "license",
+}
+
+var (
+	urlUserInfoRE = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:[^@\s]+@`)
+	mysqlDSNRE    = regexp.MustCompile(`^[^/\s:@]+:[^@\s]+@(?:tcp|unix)\(`)
+)
 
 func isSecret(name string) bool {
 	n := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(name))
@@ -138,20 +153,43 @@ func isSecret(name string) bool {
 			return true
 		}
 	}
-	// "key", "app_key", "aes-key", but not "keyword" or "hotkeys".
 	last := name[strings.LastIndexAny(name, ".")+1:]
 	l := strings.ToLower(last)
-	return l == "key" || strings.HasSuffix(l, "_key") || strings.HasSuffix(l, "-key") || strings.HasSuffix(last, "Key")
+	for _, w := range secretLeaves {
+		if l == w || strings.HasSuffix(l, "_"+w) || strings.HasSuffix(l, "-"+w) {
+			return true
+		}
+		camel := strings.ToUpper(w[:1]) + w[1:]
+		if strings.HasSuffix(last, camel) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeCredentialValue(v string) bool {
+	v = strings.TrimSpace(v)
+	return urlUserInfoRE.MatchString(v) || mysqlDSNRE.MatchString(v)
 }
 
 func mask(key, value string) string {
-	if isSecret(key) {
+	if isSecret(key) || looksLikeCredentialValue(value) {
 		return masked
 	}
 	// A list is one value here, and the secrets of its items are inside it.
 	if strings.HasPrefix(value, "[") {
-		for _, part := range strings.FieldsFunc(value, func(r rune) bool { return r == '"' }) {
+		for _, part := range strings.FieldsFunc(value, func(r rune) bool {
+			return r == '"' || r == ',' || r == '{' || r == '}' || r == '[' || r == ']'
+		}) {
+			part = strings.TrimSpace(part)
+			if k, v, ok := strings.Cut(part, ":"); ok && len(k) < 40 && isSecret(strings.TrimSpace(k)) {
+				_ = v
+				return masked
+			}
 			if len(part) < 40 && isSecret(part) {
+				return masked
+			}
+			if looksLikeCredentialValue(part) {
 				return masked
 			}
 		}

@@ -24,10 +24,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/nacos-group/nacos-sdk-go/v2/clients"
@@ -92,7 +96,8 @@ func (c Config) Registers() bool { return c.Register == nil || *c.Register }
 // developer's machine (the local environment) announcing itself in a Nacos
 // that is not on that machine. Everybody who uses that Nacos would have a
 // share of their requests sent to a laptop, to code that is half written or
-// standing on a breakpoint.
+// standing on a breakpoint. A loopback port forwarded by `devkit tunnel` or
+// `devkit takeover` to a remote Nacos counts as remote as well.
 func (c Config) CheckRegistration() error {
 	if !c.Registers() || !config.IsLocal() {
 		return nil
@@ -104,8 +109,63 @@ func (c Config) CheckRegistration() error {
 				"To work against it, set nacos.register: false, which finds the other services and reads the configuration without announcing this one",
 				config.EnvVar, config.Env(), a)
 		}
+		if target, pid, ok := forwardedLoopback(a); ok {
+			return fmt.Errorf("nacosx: %s is forwarded to %s by devkit (pid %d), not a local Nacos: "+
+				"registering there would send everybody's traffic to this machine. "+
+				"Set nacos.register: false in conf/local.yaml to use the tunnel without announcing this instance",
+				a, target, pid)
+		}
 	}
 	return nil
+}
+
+// forwardRecord mirrors $HOME/.devkit/forwards/<pid>.json written by devkit tunnel/takeover.
+type forwardRecord struct {
+	PID    int    `json:"pid"`
+	Target string `json:"target"`
+	Ports  []int  `json:"ports"`
+}
+
+func forwardedLoopback(addr string) (target string, pid int, ok bool) {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", 0, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		return "", 0, false
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", 0, false
+	}
+	files, _ := filepath.Glob(filepath.Join(home, ".devkit", "forwards", "*.json"))
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var rec forwardRecord
+		if json.Unmarshal(b, &rec) != nil || !forwardPIDAlive(rec.PID) {
+			continue
+		}
+		if slices.Contains(rec.Ports, port) {
+			t := rec.Target
+			if t == "" {
+				t = "a remote environment"
+			}
+			return t, rec.PID, true
+		}
+	}
+	return "", 0, false
+}
+
+func forwardPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 // isLoopback reports whether the Nacos address "host:port" is this machine.
@@ -177,7 +237,12 @@ type Client struct {
 	registered   map[string]bool // "service@address" registered through this client
 	closed       bool
 	stop         chan struct{}
+	wg           sync.WaitGroup
 }
+
+// sdkCloseMu serializes SDK CloseClient calls across the process: nacos-sdk-go
+// mutates an unsynchronized package-level map during client shutdown.
+var sdkCloseMu sync.Mutex
 
 var (
 	newNamingFunc = newNamingClient // replaced in tests
@@ -208,7 +273,11 @@ func New(c Config) (*Client, error) {
 		zlog.Str("namespace", c.namespaceName()),
 		zlog.Str("group", c.GroupName()),
 		zlog.Dur("took", time.Since(start).Round(time.Millisecond)))
-	go cli.watchConnection(healthInterval)
+	cli.wg.Add(1)
+	go func() {
+		defer cli.wg.Done()
+		cli.watchConnection(healthInterval)
+	}()
 	return cli, nil
 }
 
@@ -228,7 +297,11 @@ func NewWatcher(c Config) (*Client, error) {
 	}
 	cli := NewFrom(c, naming, nil)
 	zlog.Info("nacos connected (watcher)", zlog.Any("addrs", c.Addrs), zlog.Str("namespace", c.namespaceName()), zlog.Str("group", c.GroupName()))
-	go cli.watchConnection(healthInterval)
+	cli.wg.Add(1)
+	go func() {
+		defer cli.wg.Done()
+		cli.watchConnection(healthInterval)
+	}()
 	return cli, nil
 }
 
@@ -303,8 +376,16 @@ func (c *Client) Close() error {
 	c.closed = true
 	close(c.stop)
 	config := c.config
+	watch := c.watch
 	c.mu.Unlock()
 
+	c.wg.Wait()
+
+	sdkCloseMu.Lock()
+	defer sdkCloseMu.Unlock()
+	if watch != nil && watch.naming != nil {
+		watch.naming.CloseClient()
+	}
 	if config != nil {
 		config.CloseClient()
 	}
@@ -353,6 +434,10 @@ func CloseShared() {
 // (8848 -> 9848) in addition to HTTP on the main port.
 const grpcPortOffset = 1000
 
+// ErrUnreachable is returned (wrapped) by Probe when none of the configured
+// Nacos addresses answers on both its HTTP and gRPC ports.
+var ErrUnreachable = errors.New("cannot reach Nacos")
+
 // Probe checks that at least one configured server accepts TCP connections on
 // both ports a Nacos 2.x client needs, and explains the failure in terms of
 // the configuration when none does.
@@ -377,7 +462,7 @@ func Probe(c Config, timeout time.Duration) error {
 		failures = append(failures, r.err.Error())
 	}
 	sort.Strings(failures)
-	return fmt.Errorf("cannot reach Nacos: %s. Check nacos.addrs in the service configuration", strings.Join(failures, "; "))
+	return fmt.Errorf("%w: %s. Check nacos.addrs in the service configuration", ErrUnreachable, strings.Join(failures, "; "))
 }
 
 // checkAccount makes sure that a Nacos with authentication accepts the
@@ -487,8 +572,32 @@ func (c *Client) watchConnection(every time.Duration) {
 			return
 		case <-t.C:
 		}
-		outage.report(c, c.naming.ServerHealthy(), 2*every)
+		outage.report(c, c.serverHealthy(), 2*every)
 	}
+}
+
+// serverHealthy checks whether Nacos is healthy for this client. For real SDK
+// clients we first verify that at least one server's HTTP and gRPC ports both
+// accept TCP connections: nacos-sdk-go's ServerHealthy falls back to an HTTP
+// metrics endpoint when gRPC is down, which would declare the connection
+// restored while gRPC is still unreachable (and leak HTTP token errors).
+func (c *Client) serverHealthy() bool {
+	if c.naming == nil {
+		return true
+	}
+	if _, realSDK := c.naming.(*naming_client.NamingClient); realSDK && len(c.cfg.Addrs) > 0 {
+		ok := false
+		for _, a := range c.cfg.Addrs {
+			if probeOne(a, time.Second) == nil {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	return c.naming.ServerHealthy()
 }
 
 func orDefault(v, d string) string {

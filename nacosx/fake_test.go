@@ -146,6 +146,13 @@ func (f *fakeNaming) Subscribe(p *vo.SubscribeParam) error {
 	return nil
 }
 
+func (f *fakeNaming) Unsubscribe(p *vo.SubscribeParam) error {
+	f.mu.Lock()
+	delete(f.callbacks, p.ServiceName)
+	f.mu.Unlock()
+	return nil
+}
+
 // push replaces the instances of a service and tells the subscriber.
 func (f *fakeNaming) push(service string, list ...model.Instance) {
 	f.mu.Lock()

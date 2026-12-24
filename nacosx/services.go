@@ -256,7 +256,15 @@ func (c *Client) WatchServices(every time.Duration) {
 	}
 	w := &serviceWatch{naming: naming, group: c.cfg.GroupName(), this: c.registeredHere, subscribed: map[string]bool{}, known: map[string]map[string]Instance{}}
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		sdkCloseMu.Lock()
+		naming.CloseClient()
+		sdkCloseMu.Unlock()
+		return
+	}
 	c.watch = w
+	c.wg.Add(1)
 	c.mu.Unlock()
 
 	if err := w.round(); err != nil {
@@ -271,13 +279,13 @@ func (c *Client) WatchServices(every time.Duration) {
 		zlog.Str("group", w.group), zlog.Str("namespace", c.cfg.namespaceName()), zlog.Any("overview", ServiceReport{Alive: overview, This: w.this()}))
 
 	go func() {
+		defer c.wg.Done()
 		t := time.NewTicker(every)
 		defer t.Stop()
 		failing := false
 		for {
 			select {
 			case <-c.stop:
-				naming.CloseClient()
 				return
 			case <-t.C:
 				// One warning per outage: the connection has records of its own.
@@ -328,7 +336,7 @@ func (w *serviceWatch) round() error {
 				continue
 			}
 			name := name
-			err := w.naming.Subscribe(&vo.SubscribeParam{
+			param := &vo.SubscribeParam{
 				ServiceName: name,
 				GroupName:   w.group,
 				SubscribeCallback: func(instances []model.Instance, err error) {
@@ -336,8 +344,10 @@ func (w *serviceWatch) round() error {
 						w.update(name, convert(instances))
 					}
 				},
-			})
+			}
+			err := w.naming.Subscribe(param)
 			if err != nil {
+				_ = w.naming.Unsubscribe(param)
 				w.mu.Lock()
 				delete(w.subscribed, name) // the next round tries again
 				w.mu.Unlock()

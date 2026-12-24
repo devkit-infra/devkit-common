@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,11 +35,12 @@ import (
 type Value[T any] struct {
 	cur atomic.Pointer[T]
 
-	mu    sync.Mutex // one change at a time, hooks included
-	hooks []func(old, cur *T)
-	doc   map[string]string // the content in effect, flattened, for the next diff
-	sum   string            // of the content in effect
-	w     *watch
+	mu      sync.Mutex // one change at a time, hooks included
+	hooksMu sync.Mutex // guards hooks so OnChange may be called from inside a hook
+	hooks   []func(old, cur *T)
+	doc     map[string]string // the content in effect, flattened, for the next diff
+	sum     string            // of the content in effect
+	w       *watch
 }
 
 // Validator is implemented by a configuration that can tell whether it makes
@@ -60,17 +62,21 @@ type Validator interface {
 func Watch[T any](c *Client, dataID string, opts ...Option) (*Value[T], error) {
 	v := &Value[T]{}
 	v.mu.Lock() // a change that arrives before the first version is in waits
-	defer v.mu.Unlock()
 	sub := &subscriber{fn: v.changed, quiet: true}
 	w, content, err := c.follow(dataID, c.options(opts).group, sub)
 	if err != nil {
+		v.mu.Unlock()
 		return nil, err
 	}
 	v.w = w
 	if err := v.load(content); err != nil {
+		// Release Value.mu before unfollow (which takes watch.mu), preserving
+		// lock order against an incoming push that holds watch.mu.
+		v.mu.Unlock()
 		w.unfollow(sub)
 		return nil, err
 	}
+	v.mu.Unlock()
 	return v, nil
 }
 
@@ -115,14 +121,17 @@ func (v *Value[T]) Get() *T { return v.cur.Load() }
 // The calls come one at a time, in the order of the changes; a panic in fn is
 // logged. Most code needs no hook, only Get.
 func (v *Value[T]) OnChange(fn func(old, cur *T)) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.hooksMu.Lock()
+	defer v.hooksMu.Unlock()
 	v.hooks = append(v.hooks, fn)
 }
 
 func (v *Value[T]) changed(content string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.cur.Load() == nil {
+		return // initial load failed and is unfollowing
+	}
 	w := v.w
 	if isBlank(content) {
 		zlog.Warn("config deleted or emptied; the previous one stays in effect", w.fields()...)
@@ -145,7 +154,10 @@ func (v *Value[T]) changed(content string) {
 		zlog.Info("config changed", append(fields, zlog.Any("changes", changes))...)
 	}
 	v.warnUnknown(unknown)
-	for _, fn := range v.hooks {
+	v.hooksMu.Lock()
+	hooks := slices.Clone(v.hooks)
+	v.hooksMu.Unlock()
+	for _, fn := range hooks {
 		v.hook(fn, old, cur)
 	}
 }
@@ -279,9 +291,36 @@ func leaf(v any) string {
 		var b bytes.Buffer
 		enc := json.NewEncoder(&b)
 		enc.SetEscapeHTML(false)
-		if err := enc.Encode(x); err == nil {
+		if err := enc.Encode(stringifyMaps(x)); err == nil {
 			return strings.TrimSpace(b.String())
 		}
 	}
 	return fmt.Sprint(v)
+}
+
+// stringifyMaps converts map[any]any inside YAML lists into map[string]any so
+// json.Encoder never falls back to fmt.Sprint on non-string map keys.
+func stringifyMaps(v any) any {
+	switch x := v.(type) {
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = stringifyMaps(e)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, e := range x {
+			out[k] = stringifyMaps(e)
+		}
+		return out
+	case map[any]any:
+		out := make(map[string]any, len(x))
+		for k, e := range x {
+			out[fmt.Sprint(k)] = stringifyMaps(e)
+		}
+		return out
+	default:
+		return v
+	}
 }

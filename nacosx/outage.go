@@ -65,6 +65,7 @@ func (o *outageState) begin(cause string) {
 	o.down, o.since, o.reminded, o.suppressed = true, time.Now(), time.Now(), 0
 	fields := []zlog.Field{}
 	if cause != "" {
+		cause = redactSDKText(cause)
 		cause, _, _ = strings.Cut(cause, "\n")
 		fields = append(fields, zlog.Str("cause", clipTo(cause, 300)))
 	}

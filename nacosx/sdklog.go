@@ -2,6 +2,7 @@ package nacosx
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -11,6 +12,17 @@ import (
 
 	"github.com/sezznaw/devkit-common/zlog"
 )
+
+var (
+	sdkJSONSecretRE  = regexp.MustCompile(`(?i)"(accessToken|password|secretKey|accessKey)"\s*:\s*"[^"]*"`)
+	sdkQuerySecretRE = regexp.MustCompile(`(?i)\b(accessToken|password|secretKey|accessKey)=([^\s&"',}]+)`)
+)
+
+func redactSDKText(msg string) string {
+	msg = sdkJSONSecretRE.ReplaceAllString(msg, `"$1":"***"`)
+	msg = sdkQuerySecretRE.ReplaceAllString(msg, `$1=***`)
+	return msg
+}
 
 // sdkLogger sends the Nacos SDK's own records through zlog. Left alone, the
 // SDK writes them to a file of its own (nacos-sdk.log), where nobody looks:
@@ -69,6 +81,7 @@ func bridgeSDKLog(level string) {
 }
 
 func (s *sdkLogger) log(lv zapcore.Level, msg string) {
+	msg = redactSDKText(msg)
 	if lv == zapcore.WarnLevel {
 		for _, r := range routine {
 			if strings.Contains(msg, r) {

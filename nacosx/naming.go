@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -86,7 +87,7 @@ func (c *Client) Register(r Registration) (deregister func() error, err error) {
 		r.Weight = 10
 	}
 	group := c.cfg.GroupName()
-	_, err = c.naming.RegisterInstance(vo.RegisterInstanceParam{
+	ok, err := c.naming.RegisterInstance(vo.RegisterInstanceParam{
 		Ip:          ip,
 		Port:        port,
 		ServiceName: r.Service,
@@ -100,6 +101,9 @@ func (c *Client) Register(r Registration) (deregister func() error, err error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("nacosx: register %s: %w", r.Service, err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("nacosx: register %s: rejected by Nacos (check write permissions on namespace %s)", r.Service, c.cfg.namespaceName())
 	}
 	instance := net.JoinHostPort(ip, strconv.FormatUint(port, 10))
 	c.mu.Lock()
@@ -118,7 +122,8 @@ func (c *Client) Register(r Registration) (deregister func() error, err error) {
 	var once sync.Once
 	return func() (err error) {
 		once.Do(func() {
-			_, err = c.naming.DeregisterInstance(vo.DeregisterInstanceParam{
+			var ok bool
+			ok, err = c.naming.DeregisterInstance(vo.DeregisterInstanceParam{
 				Ip:          ip,
 				Port:        port,
 				ServiceName: r.Service,
@@ -128,6 +133,10 @@ func (c *Client) Register(r Registration) (deregister func() error, err error) {
 			})
 			if err != nil {
 				err = fmt.Errorf("nacosx: deregister %s: %w", r.Service, err)
+				return
+			}
+			if !ok {
+				err = fmt.Errorf("nacosx: deregister %s: rejected by Nacos", r.Service)
 				return
 			}
 			c.mu.Lock()
@@ -312,9 +321,10 @@ func (c *Client) Subscribe(name string, fn func([]Instance)) error {
 		return err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.subs = append(s.subs, fn)
-	s.call(fn, s.list())
+	snap := s.list()
+	s.mu.Unlock()
+	s.call(fn, snap)
 	return nil
 }
 
@@ -350,6 +360,7 @@ func (c *Client) subscribe(name string) (*service, error) {
 		},
 	}
 	if err := c.naming.Subscribe(param); err != nil {
+		_ = c.naming.Unsubscribe(param)
 		return nil, fmt.Errorf("nacosx: subscribe to %s: %w", name, err)
 	}
 	s.param = param
@@ -366,8 +377,8 @@ func (c *Client) subscribe(name string) (*service, error) {
 // that lost its data), and the record should say what callers really use.
 func (s *service) observe(list []Instance, pushed bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if len(list) == 0 && !pushed && s.seen {
+		s.mu.Unlock()
 		return
 	}
 	cur := make(map[string]Instance, len(list))
@@ -378,6 +389,7 @@ func (s *service) observe(list []Instance, pushed bool) {
 	first := !s.seen
 	s.seen, s.known = true, cur
 	if len(changes) == 0 && !first {
+		s.mu.Unlock()
 		return
 	}
 	usable := 0
@@ -405,8 +417,11 @@ func (s *service) observe(list []Instance, pushed bool) {
 	default:
 		info("instances changed", fields...)
 	}
-	for _, fn := range s.subs {
-		s.call(fn, s.list())
+	subs := slices.Clone(s.subs)
+	snap := s.list()
+	s.mu.Unlock()
+	for _, fn := range subs {
+		s.call(fn, snap)
 	}
 }
 
