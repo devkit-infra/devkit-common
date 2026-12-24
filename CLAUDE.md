@@ -896,11 +896,22 @@ same way.
 - Tags are plain semver (`v0.1.0`). Once a tag is pushed, proxy.golang.org
   caches that version forever: never move or re-push a tag, publish the next
   version instead. `v0.1.0` is already cached.
+- A release is made with `scripts/tag.sh vX.Y.Z` (`-m "<message>"` for an annotated tag, as the
+  recent releases have; `--dry-run` to see what it would push), never with `git tag` and
+  `git push` by hand. Push the commit to a branch first: CI runs on every branch, the script
+  waits for it and only on a green run pushes main and the tag, in one atomic push. It refuses a
+  version that is not newer than every release, a working tree with changes, a HEAD that does
+  not contain origin/main, and a commit whose CI is red or never ran. That used to be a rule
+  somebody had to remember: of the fourteen releases from v0.74.0 to v0.79.0 (2026-10-27 to
+  11-06), nine sit on a commit with a failed job (`mysql` in eight, with a test known to be
+  flaky; `test` in two), and a red job hides the next real failure. The script was tested
+  against a scratch origin and a fake `gh`.
 - While on 0.x, a breaking change bumps the minor version.
-- The `kitex-service` template pins `CommonVersion` and `KitexVersion`. After
-  tagging a release here, bump those defaults in
-  `../devkit-registry/components/kitex-service/component.json` and publish a
-  new template version, otherwise new services keep getting the old common.
+- Both service templates pin `CommonVersion` (and `KitexVersion` / `HertzVersion`). After a
+  release here, raise them, and the literals in the `post_update` hooks, in
+  `../devkit-registry/components/kitex-service/component.json` and
+  `.../hertz-service/component.json`, and publish new versions of both templates; otherwise new
+  services keep getting the old library.
 - The Kitex version in `go.mod` and the template's `KitexVersion` (which also
   selects the `kitex` code generator version) must match.
 
