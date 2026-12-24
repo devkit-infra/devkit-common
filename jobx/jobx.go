@@ -25,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/sezznaw/devkit-common/internal/lease"
 	"github.com/sezznaw/devkit-common/zlog"
 )
 
@@ -56,11 +57,15 @@ type Spec struct {
 
 const (
 	defaultTimeout = 10 * time.Minute
-	// LockTTLSlack is added to the timeout for the lock, so a run that hits
-	// its timeout still owns the lock while it winds down.
+	// lockTTLSlack is kept only for custom Locker implementations that do not
+	// implement redis.Cmdable; real Redis clients use a short renewed lease.
 	lockTTLSlack = time.Minute
 	tracerName   = "github.com/sezznaw/devkit-common/jobx"
 )
+
+// leaseTTL is how long a job's lock lives without renewal: short so a killed
+// Pod's lock clears within half a minute instead of blocking retries for hours.
+var leaseTTL = 30 * time.Second
 
 var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 var cronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
@@ -140,6 +145,9 @@ type Locker interface {
 // ErrLocked: another run of the job holds the lock.
 var ErrLocked = errors.New("jobx: another run of this job is in progress")
 
+// ErrLockLost: the job lost its lock in Redis while running.
+var ErrLockLost = errors.New("jobx: lost the job lock while running")
+
 // Execute runs one job: a root span and a logger with the run id, the lock,
 // the timeout, a recovered panic as a failure, and one record at the end
 // with the result and the duration. The error is what the process exits
@@ -170,32 +178,61 @@ func Execute(ctx context.Context, service string, jobs []Job, name string, lock 
 	ctx = zlog.CtxWith(ctx, zlog.Str("job", j.Name), zlog.Str("run_id", runID), zlog.Str("trace_id", traceID))
 	log := zlog.Ctx(ctx)
 
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+	runCtx, cancelTimeout := context.WithTimeout(runCtx, j.timeout())
+	defer cancelTimeout()
+
 	key := fmt.Sprintf("job:%s:%s", service, j.Name)
+	var held *lease.Lease
 	if lock != nil {
-		ok, lerr := lock.SetNX(ctx, key, runID, j.timeout()+lockTTLSlack).Result()
-		if lerr != nil {
-			log.Error("job lock unavailable; not running", zlog.Err(lerr))
-			return fmt.Errorf("jobx: lock: %w", lerr)
+		if rdb, ok := lock.(redis.Cmdable); ok {
+			var lerr error
+			held, lerr = lease.Take(ctx, rdb, key, runID, leaseTTL, func(why error) {
+				cancelRun(fmt.Errorf("%w: %w", ErrLockLost, why))
+			})
+			if lerr != nil {
+				log.Error("job lock unavailable; not running", zlog.Err(lerr))
+				return fmt.Errorf("jobx: lock: %w", lerr)
+			}
+			if held == nil {
+				log.Warn("job skipped: another run holds the lock")
+				return ErrLocked
+			}
+			defer func() {
+				if rerr := held.Release(ctx); rerr != nil {
+					log.Warn("job lock release failed; it expires on its own", zlog.Err(rerr))
+				}
+			}()
+		} else {
+			ok, lerr := lock.SetNX(ctx, key, runID, j.timeout()+lockTTLSlack).Result()
+			if lerr != nil {
+				log.Error("job lock unavailable; not running", zlog.Err(lerr))
+				return fmt.Errorf("jobx: lock: %w", lerr)
+			}
+			if !ok {
+				log.Warn("job skipped: another run holds the lock")
+				return ErrLocked
+			}
+			defer lock.Del(context.WithoutCancel(ctx), key)
 		}
-		if !ok {
-			log.Warn("job skipped: another run holds the lock")
-			return ErrLocked
-		}
-		defer lock.Del(context.WithoutCancel(ctx), key)
 	} else {
 		log.Warn("job runs without a lock: redis.enabled is false; the CronJob's concurrencyPolicy is the only guard")
 	}
 
 	log.Info("job started", zlog.Str("schedule", j.Schedule), zlog.Dur("timeout", j.timeout()))
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, j.timeout())
-	defer cancel()
-	err = runSafely(ctx, j)
+	err = runSafely(runCtx, j)
+	if err == nil && held != nil {
+		if lost := held.Lost(); lost != nil {
+			err = fmt.Errorf("%w: %w", ErrLockLost, lost)
+		}
+	}
 	took := time.Since(start)
 	switch {
 	case err == nil:
 		log.Info("job finished", zlog.Dur("took", took))
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case errors.Is(runCtx.Err(), context.DeadlineExceeded) && !errors.Is(context.Cause(runCtx), ErrLockLost):
 		err = fmt.Errorf("jobx: job %q timed out after %s: %w", j.Name, j.timeout(), err)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "timeout")

@@ -94,3 +94,61 @@ func TestExecute(t *testing.T) {
 		t.Errorf("no locker: %v", err)
 	}
 }
+
+func TestLeaseExpiresSoonAfterKillAndNeverDeletesAnotherRun(t *testing.T) {
+	zlogtest.Discard(t)
+	oldTTL := leaseTTL
+	leaseTTL = 300 * time.Millisecond
+	t.Cleanup(func() { leaseTTL = oldTTL })
+
+	srv := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	defer rdb.Close()
+	ctx := context.Background()
+
+	firstRunning, firstMayReturn := make(chan struct{}), make(chan struct{})
+	secondRunning, secondMayReturn := make(chan struct{}), make(chan struct{})
+	runNum := 0
+	jobs := []Job{{Name: "nightly", Schedule: "0 2 * * *", Timeout: 2 * time.Hour, Run: func(context.Context) error {
+		runNum++
+		switch runNum {
+		case 1:
+			close(firstRunning)
+			<-firstMayReturn
+		case 2:
+			close(secondRunning)
+			<-secondMayReturn
+		}
+		return nil
+	}}}
+
+	doneA := make(chan error, 1)
+	go func() { doneA <- Execute(ctx, "svc", jobs, "nightly", rdb) }()
+	<-firstRunning
+
+	// Even with a 2h timeout, the Redis lock TTL is short (~300ms in this test, 30s in prod).
+	if ttl := srv.TTL("job:svc:nightly"); ttl <= 0 || ttl > time.Second {
+		t.Fatalf("lock TTL = %s, want short renewed lease", ttl)
+	}
+
+	// Simulate A losing its key (e.g. Redis lost key or A hung without renewal): B acquires the lock.
+	rdb.Del(ctx, "job:svc:nightly")
+	doneB := make(chan error, 1)
+	go func() { doneB <- Execute(ctx, "svc", jobs, "nightly", rdb) }()
+	<-secondRunning
+	time.Sleep(150 * time.Millisecond) // let A's renewal tick observe that B now holds the key
+
+	// When A finally returns, its deferred Release must NOT delete B's lock!
+	close(firstMayReturn)
+	errA := <-doneA
+	if !errors.Is(errA, ErrLockLost) {
+		t.Fatalf("run A lost lock but returned %v, want ErrLockLost", errA)
+	}
+	if errC := Execute(ctx, "svc", jobs, "nightly", rdb); !errors.Is(errC, ErrLocked) {
+		t.Fatalf("run C while B holds lock got %v, want ErrLocked", errC)
+	}
+	close(secondMayReturn)
+	if errB := <-doneB; errB != nil {
+		t.Fatalf("run B failed: %v", errB)
+	}
+}
