@@ -96,7 +96,7 @@ func TestPublicMethodsAndSecurity(t *testing.T) {
     ProfileResp GetProfile(1: ProfileReq req) (api.post="/v1/member/getProfile")
 }`)
 	pub := PublicMethods(src)
-	if !pub["Login"] || pub["GetProfile"] {
+	if !pub["S.Login"] || pub["S.GetProfile"] {
 		t.Fatalf("%v", pub)
 	}
 	doc := "openapi: 3.0.3\ninfo:\n  title: x\n  version: '1'\npaths:\n  /v1/auth/login:\n    post:\n      operationId: S_Login\n      responses: {}\n  /v1/member/getProfile:\n    post:\n      operationId: S_GetProfile\n      responses: {}\n"
@@ -140,19 +140,19 @@ func TestSplitSummaryDropsDirectives(t *testing.T) {
 func TestPermMethods(t *testing.T) {
 	src := []byte("service S {\n    // 管理员列表\n    // @perm admin.view\n    ListResp AdminList(1: ListReq req) (api.post=\"/v1/admin/list\")\n    // 当前登录\n    MeResp AuthMe(1: MeReq req) (api.post=\"/v1/auth/me\")\n}\n")
 	got := PermMethods(src)
-	if len(got) != 1 || got["AdminList"] != "admin.view" {
+	if len(got) != 1 || got["S.AdminList"] != "admin.view" {
 		t.Fatalf("%v", got)
 	}
 	// A qualified return type (common.Empty: a method that returns nothing)
 	// is a method too; its directives were silently dropped before v0.55.1.
 	qualified := []byte("service S {\n    // 删角色\n    // @perm role.manage\n    common.Empty Delete(1: DeleteReq req) (api.post=\"/v1/role/delete\")\n    // 重置密码\n    // @public\n    // @limit 10/m\n    common.Empty Reset(1: ResetReq req) (api.post=\"/v1/auth/reset\")\n}\n")
-	if p := PermMethods(qualified); len(p) != 1 || p["Delete"] != "role.manage" {
+	if p := PermMethods(qualified); len(p) != 1 || p["S.Delete"] != "role.manage" {
 		t.Fatalf("perm on a common.Empty method: %v", p)
 	}
-	if pub := PublicMethods(qualified); !pub["Reset"] || pub["Delete"] {
+	if pub := PublicMethods(qualified); !pub["S.Reset"] || pub["S.Delete"] {
 		t.Fatalf("public on a common.Empty method: %v", pub)
 	}
-	if l := LimitMethods(qualified); l["Reset"] != "10/m" {
+	if l := LimitMethods(qualified); l["S.Reset"] != "10/m" {
 		t.Fatalf("limit on a common.Empty method: %v", l)
 	}
 	doc := "openapi: 3.0.3\ninfo:\n  title: x\n  version: '1'\npaths:\n  /v1/admin/list:\n    post:\n      operationId: S_AdminList\n      responses: {}\n  /v1/auth/me:\n    post:\n      operationId: S_AuthMe\n      responses: {}\n"
@@ -241,7 +241,7 @@ func TestErrorCodes(t *testing.T) {
 func TestMaxBodyMethods(t *testing.T) {
 	src := []byte("service S {\n    // 批量添加\n    // @perm agency.manage\n    // @maxbody 384k\n    common.Empty Add(1: AddReq req) (api.post=\"/v1/agency/add\")\n    // 列表\n    ListResp List(1: ListReq req) (api.post=\"/v1/agency/list\")\n}\n")
 	got := MaxBodyMethods(src)
-	if len(got) != 1 || got["Add"] != "384k" {
+	if len(got) != 1 || got["S.Add"] != "384k" {
 		t.Fatalf("%v", got)
 	}
 	doc := "openapi: 3.0.3\ninfo:\n  title: x\n  version: '1'\npaths:\n  /v1/agency/add:\n    post:\n      operationId: S_Add\n      responses: {}\n  /v1/agency/list:\n    post:\n      operationId: S_List\n      responses: {}\n"
@@ -257,7 +257,7 @@ func TestMaxBodyMethods(t *testing.T) {
 func TestSensitiveMethods(t *testing.T) {
 	src := []byte("service S {\n    // 查看完整信息\n    // @perm member.manage\n    // @sensitive\n    Revealed Reveal(1: RevealReq req) (api.post=\"/v1/member/reveal\")\n    // 列表\n    ListResp List(1: ListReq req) (api.post=\"/v1/member/list\")\n}\n")
 	got := SensitiveMethods(src)
-	if len(got) != 1 || got["Reveal"] != "true" {
+	if len(got) != 1 || got["S.Reveal"] != "true" {
 		t.Fatalf("%v", got)
 	}
 	doc := "openapi: 3.0.3\ninfo:\n  title: x\n  version: '1'\npaths:\n  /v1/member/reveal:\n    post:\n      operationId: S_Reveal\n      responses: {}\n  /v1/member/list:\n    post:\n      operationId: S_List\n      responses: {}\n"
@@ -292,7 +292,7 @@ service MemberService {
 }
 `)
 	d := ParseDirectives(src)
-	if len(d.Groups) != 3 || d.Groups["GetProfile"] != "个人资料" || d.Groups["ChangePassword"] != "账户 安全" || d.Groups["UpdateAvatar"] != "个人资料" {
+	if len(d.Groups) != 3 || d.Groups["MemberService.GetProfile"] != "个人资料" || d.Groups["MemberService.ChangePassword"] != "账户 安全" || d.Groups["MemberService.UpdateAvatar"] != "个人资料" {
 		t.Fatalf("groups: %+v", d.Groups)
 	}
 	if len(d.GroupOrder) != 2 || d.GroupOrder[0] != "个人资料" || d.GroupOrder[1] != "账户 安全" {
@@ -414,5 +414,177 @@ func TestGroupsMerge(t *testing.T) {
 	}
 	if strings.Join(names, ",") != "会员,会员/通用,钱包,钱包/通用" {
 		t.Fatalf("merged tags: %v", names)
+	}
+}
+
+func TestDirectiveContiguityAnchoringAndIsolation(t *testing.T) {
+	src := []byte(`
+// 文件头提到 @public、@perm admin.all、@sensitive、@limit 1/s、@maxbody 99m、@audit，绝不能落到第一个方法上
+
+service MemberService { // comment behind opening brace
+    // 登录
+    // @public（自助登录）
+    // @limit 30/m   // 独立网络
+    LoginResp Login(1: LoginReq req) (api.post="/member/login")
+
+    // 旧的验证码登录，先停用（后面有空行）
+    // @public
+    // LoginResp LoginBySMS(1: LoginReq req) (api.post="/member/login/sms")
+
+    // 提现
+    WithdrawResp Withdraw(1: WithdrawReq req) (api.post="/wallet/withdraw")
+
+    // 旧接口直接注释掉且未留空行，指令也不能落到下一个方法
+    // @public
+    // @perm leak.perm
+    // LoginResp OldLogin(1: LoginReq req) (api.post="/member/oldLogin")
+    // 改密码
+    common.Empty ChangePassword(1: ChangePasswordReq req) (api.post="/member/password")
+
+    // 余额。注意：不是 @public，要登录；也不要写 @perm wallet.free 或 @limit off 或 @audit
+    /* @public */
+    // @publicity
+    // @permission nope
+    // @limiting 5/s
+    // @docs group: 悬空分组
+
+    // 真实注释块
+    BalanceResp Balance(1: BalanceReq req) (api.get="/wallet/balance")
+
+    // 容器返回类型
+    // @public
+    // @limit 20/m
+    // @maxbody 64k
+    // @audit
+    // @sensitive
+    // @docs group: 目录
+    list<common.Item> ListItems(1: ListReq req) (api.post="/member/items")
+
+    // 嵌套 map 返回类型
+    // @perm member.map.view   查看映射
+    // @noaudit
+    map<string, list<Item>> MapItems(1: ListReq req) (api.post="/member/map")
+}
+
+service AdminService {
+    // 同名的 Login 与 ListItems，在另一个 service 里没有标 @public，绝不能被免登录
+    // @perm admin.login.audit
+    // @audit
+    LoginResp Login(1: LoginReq req) (api.post="/admin/login")
+
+    // @perm admin.items.view
+    list<common.Item> ListItems(1: ListReq req) (api.post="/admin/items")
+}
+`)
+
+	pub := PublicMethods(src)
+	if !pub["MemberService.Login"] || !pub["MemberService.ListItems"] || len(pub) != 2 {
+		t.Fatalf("unexpected public methods: %v", pub)
+	}
+	for _, forbidden := range []string{
+		"MemberService.Withdraw",
+		"MemberService.ChangePassword",
+		"MemberService.Balance",
+		"MemberService.MapItems",
+		"AdminService.Login",
+		"AdminService.ListItems",
+	} {
+		if pub[forbidden] {
+			t.Errorf("%s must NOT be marked public", forbidden)
+		}
+	}
+
+	perms := PermMethods(src)
+	if len(perms) != 3 ||
+		perms["MemberService.MapItems"] != "member.map.view" ||
+		perms["AdminService.Login"] != "admin.login.audit" ||
+		perms["AdminService.ListItems"] != "admin.items.view" {
+		t.Fatalf("unexpected perms: %v", perms)
+	}
+
+	limits := LimitMethods(src)
+	if len(limits) != 2 || limits["MemberService.Login"] != "30/m" || limits["MemberService.ListItems"] != "20/m" {
+		t.Fatalf("unexpected limits: %v", limits)
+	}
+
+	bodies := MaxBodyMethods(src)
+	if len(bodies) != 1 || bodies["MemberService.ListItems"] != "64k" {
+		t.Fatalf("unexpected maxbodies: %v", bodies)
+	}
+
+	audits := AuditMethods(src)
+	if len(audits) != 3 || !audits["MemberService.ListItems"] || audits["MemberService.MapItems"] || !audits["AdminService.Login"] {
+		t.Fatalf("unexpected audits: %v", audits)
+	}
+
+	sens := SensitiveMethods(src)
+	if len(sens) != 1 || sens["MemberService.ListItems"] != "true" {
+		t.Fatalf("unexpected sensitives: %v", sens)
+	}
+
+	d := ParseDirectives(src)
+	if len(d.Groups) != 1 || d.Groups["MemberService.ListItems"] != "目录" {
+		t.Fatalf("unexpected groups: %+v", d.Groups)
+	}
+
+	// Verify OpenAPI Patch isolates MemberService vs AdminService on identically named methods.
+	doc := `openapi: 3.0.3
+info:
+  title: x
+  version: "1"
+paths:
+  /v1/member/login:
+    post:
+      operationId: MemberService_Login
+      responses: {}
+  /v1/admin/login:
+    post:
+      operationId: AdminService_Login
+      responses: {}
+  /v1/member/items:
+    post:
+      operationId: MemberService_ListItems
+      responses: {}
+  /v1/admin/items:
+    post:
+      operationId: AdminService_ListItems
+      responses: {}
+`
+	out, err := Patch([]byte(doc), "x", "1", "", "x", d, pub, perms, audits, limits, bodies, sens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Paths map[string]map[string]struct {
+			Security   []map[string][]string `yaml:"security"`
+			Permission string                `yaml:"x-permission"`
+			RateLimit  string                `yaml:"x-rate-limit"`
+			MaxBody    string                `yaml:"x-max-body"`
+			Audit      string                `yaml:"x-audit"`
+			Sensitive  string                `yaml:"x-sensitive"`
+			Tags       []string              `yaml:"tags"`
+		} `yaml:"paths"`
+	}
+	if err := yaml.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(parsed.Paths["/v1/member/login"]["post"].Security) != 0 {
+		t.Error("/v1/member/login should have security: []")
+	}
+	if len(parsed.Paths["/v1/admin/login"]["post"].Security) == 0 {
+		t.Error("/v1/admin/login collided with MemberService.Login and became public!")
+	}
+	if got := parsed.Paths["/v1/admin/login"]["post"].Permission; got != "admin.login.audit" {
+		t.Errorf("/v1/admin/login x-permission = %q", got)
+	}
+	if got := parsed.Paths["/v1/member/login"]["post"].Permission; got != "" {
+		t.Errorf("/v1/member/login leaked x-permission = %q", got)
+	}
+	if got := parsed.Paths["/v1/member/items"]["post"].Tags; len(got) != 1 || got[0] != "member/目录" {
+		t.Errorf("/v1/member/items tags = %v", got)
+	}
+	if got := parsed.Paths["/v1/admin/items"]["post"].Tags; len(got) != 1 || got[0] != "admin" {
+		t.Errorf("/v1/admin/items leaked group tag: %v", got)
 	}
 }
