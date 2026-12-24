@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -54,6 +55,7 @@ const (
 
 	defaultUserChannel = "user:"
 	defaultTokenTTL    = 24 * time.Hour
+	maxResponseBytes   = 4 << 20
 	tracerName         = "github.com/sezznaw/devkit-common/centrifugox"
 )
 
@@ -68,6 +70,9 @@ func (c Config) SourceName() string {
 func (c Config) Validate() error {
 	if !c.Enabled {
 		return nil
+	}
+	if c.TokenTTL < 0 {
+		return fmt.Errorf("centrifugox: centrifugo.token_ttl %s: must not be negative", time.Duration(c.TokenTTL))
 	}
 	switch c.SourceName() {
 	case SourceStatic:
@@ -117,7 +122,10 @@ func Open(ctx context.Context, t Target, cfg Config) (*Client, error) {
 		secret:      []byte(t.TokenSecret),
 		ttl:         cfg.TokenTTL.Or(defaultTokenTTL),
 		userChannel: cmp.Or(cfg.UserChannel, defaultUserChannel),
-		http:        &http.Client{Timeout: 10 * time.Second},
+		http: &http.Client{
+			Transport: newTransport(),
+			Timeout:   10 * time.Second,
+		},
 	}
 	if c.key == "" {
 		return c, nil // signs tokens only
@@ -220,13 +228,28 @@ func (c *Client) UserChannel(userID string) string {
 	return c.userChannel + userID
 }
 
-// apiError is Centrifugo's error object.
-type apiError struct {
+func newTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
+// APIError is Centrifugo's API error object, returned when an HTTP API call
+// answers with a non-zero error code so callers can inspect Code with
+// errors.As.
+type APIError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
 
-func (e *apiError) Error() string { return fmt.Sprintf("centrifugo error %d: %s", e.Code, e.Message) }
+func (e *APIError) Error() string { return fmt.Sprintf("centrifugo error %d: %s", e.Code, e.Message) }
 
 // call POSTs one API method and decodes its result.
 func (c *Client) call(ctx context.Context, method string, params any, result any) error {
@@ -249,16 +272,25 @@ func (c *Client) call(ctx context.Context, method string, params any, result any
 		return err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("centrifugo %s: read response: %w", method, err)
+	}
+	if int64(len(raw)) > maxResponseBytes {
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("centrifugo %s: HTTP %d: %s", method, resp.StatusCode, clip(strings.TrimSpace(string(raw[:512])), 512))
+		}
+		return fmt.Errorf("centrifugo %s: response body exceeds %d bytes", method, maxResponseBytes)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("centrifugo %s: HTTP %d: %s", method, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("centrifugo %s: HTTP %d: %s", method, resp.StatusCode, clip(strings.TrimSpace(string(raw)), 512))
 	}
 	var envelope struct {
-		Error  *apiError       `json:"error"`
+		Error  *APIError       `json:"error"`
 		Result json.RawMessage `json:"result"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return fmt.Errorf("centrifugo %s: %w: %s", method, err, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("centrifugo %s: %w: %s", method, err, clip(strings.TrimSpace(string(raw)), 512))
 	}
 	if envelope.Error != nil && envelope.Error.Code != 0 {
 		return envelope.Error
@@ -267,4 +299,11 @@ func (c *Client) call(ctx context.Context, method string, params any, result any
 		return json.Unmarshal(envelope.Result, result)
 	}
 	return nil
+}
+
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "..."
+	}
+	return s
 }

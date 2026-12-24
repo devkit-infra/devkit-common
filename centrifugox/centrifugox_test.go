@@ -1,8 +1,10 @@
 package centrifugox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -67,8 +69,10 @@ func TestPublishHistoryAndErrors(t *testing.T) {
 	if err != nil || len(hist) != 1 || !strings.Contains(string(hist[0]), "member.updated") {
 		t.Errorf("history: %v %v", hist, err)
 	}
-	if err := c.Publish(context.Background(), "forbidden:x", nil); err == nil || !strings.Contains(err.Error(), "permission denied") {
-		t.Errorf("an API error is returned as it is: %v", err)
+	err = c.Publish(context.Background(), "forbidden:x", nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != 103 || apiErr.Message != "permission denied" {
+		t.Errorf("an APIError must be inspectable via errors.As: %v", err)
 	}
 	if _, err := Open(context.Background(), Target{APIAddr: srv.URL, APIKey: "wrong"}, Config{}); err == nil || !strings.Contains(err.Error(), "API key") {
 		t.Errorf("a wrong key fails Open with the hint: %v", err)
@@ -191,5 +195,61 @@ func TestSplitKeys(t *testing.T) {
 	}
 	if _, err := Open(context.Background(), Target{APIAddr: srv.URL}, Config{}); err == nil {
 		t.Fatal("no key accepted")
+	}
+}
+
+func TestTransportPoolAndBodyReadGuards(t *testing.T) {
+	zlogtest.Discard(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/") {
+		case "info":
+			w.Write([]byte(`{"result":{}}`))
+		case "publish":
+			var p map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			switch p["channel"] {
+			case "cut":
+				w.Header().Set("Content-Length", "1024")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"result":`))
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+					}
+				}
+			case "oversize":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"result":{"pad":"`))
+				chunk := bytes.Repeat([]byte("a"), 64<<10)
+				for written := 0; written <= maxResponseBytes; written += len(chunk) {
+					if _, err := w.Write(chunk); err != nil {
+						return
+					}
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c1, err := Open(context.Background(), Target{APIAddr: srv.URL, APIKey: "key"}, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Open(context.Background(), Target{APIAddr: srv.URL, APIKey: "key"}, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr1, ok1 := c1.http.Transport.(*http.Transport)
+	tr2, ok2 := c2.http.Transport.(*http.Transport)
+	if !ok1 || !ok2 || tr1 == http.DefaultTransport || tr1 == tr2 || tr1.MaxIdleConnsPerHost != 32 {
+		t.Fatalf("expected dedicated pooled transport with MaxIdleConnsPerHost=32, got tr1=%+v same=%v", tr1, tr1 == tr2)
+	}
+
+	if err := c1.Publish(context.Background(), "cut", map[string]any{}); err == nil || !strings.Contains(err.Error(), "read response") {
+		t.Errorf("truncated body read error should be surfaced, got %v", err)
+	}
+	if err := c1.Publish(context.Background(), "oversize", map[string]any{}); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("oversized body should be rejected, got %v", err)
 	}
 }
