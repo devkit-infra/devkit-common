@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "service": "ser-order",
+  "tag": "alice",
+  "env": "dev",
+  "pid": 42424,
+  "heartbeat": "2026-12-24T12:00:00Z",
+  "env_vars": {
+    "NACOS_NAMESPACE": "dev-ns",
+    "NACOS_USERNAME": "nacos",
+    "NACOS_PASSWORD": "secret"
+  },
+  "rewrite": {
+    "nacos.infra.svc.cluster.local:8848": "127.0.0.1:18848"
+  },
+  "services": {
+    "ser-wallet": "127.0.0.1:9100"
+  }
+}

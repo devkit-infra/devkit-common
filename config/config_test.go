@@ -104,3 +104,73 @@ func TestExpandDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestDollarLiteralsSpecialValuesAndForms(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "x.yaml")
+
+	// Bare $ literals (passwords, bcrypt hashes, regex anchors) stay untouched.
+	body := "literal: \"pa$$w0rd\"\nhash: \"$2a$10$N9qo8uLOickgx2ZMRZoMye\"\npattern: \"^[a-z]+$\"\nsecret: \"abc$def\"\nport: ${PORT_NUM:-9090}\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var c struct {
+		Literal string `yaml:"literal"`
+		Hash    string `yaml:"hash"`
+		Pattern string `yaml:"pattern"`
+		Secret  string `yaml:"secret"`
+		Port    int    `yaml:"port"`
+	}
+	if err := LoadFile(path, &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.Literal != "pa$$w0rd" || c.Hash != "$2a$10$N9qo8uLOickgx2ZMRZoMye" || c.Pattern != "^[a-z]+$" || c.Secret != "abc$def" || c.Port != 9090 {
+		t.Fatalf("unexpected literals: %+v", c)
+	}
+
+	// Quotes, backslashes, and newlines inside env values never corrupt or inject YAML.
+	const tmpl = "nacos:\n  username: \"${CFG_USER}\"\n  password: \"${CFG_PW}\"\n"
+	if err := os.WriteFile(path, []byte(tmpl), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, pw := range []string{`Zk9"w`, `ab\tcd`, `ab\dcd`, `C:\new\temp`, "x\"\n  register: false"} {
+		t.Setenv("CFG_USER", "nacos")
+		t.Setenv("CFG_PW", pw)
+		var nc struct {
+			Nacos struct {
+				Username string `yaml:"username"`
+				Password string `yaml:"password"`
+				Register *bool  `yaml:"register"`
+			} `yaml:"nacos"`
+		}
+		if err := LoadFile(path, &nc); err != nil {
+			t.Fatalf("pw=%q failed: %v", pw, err)
+		}
+		if nc.Nacos.Password != pw || nc.Nacos.Username != "nacos" || nc.Nacos.Register != nil {
+			t.Fatalf("pw=%q got %+v", pw, nc.Nacos)
+		}
+	}
+
+	// ${VAR:?msg} succeeds when set, errors naming VAR when unset; unknown forms error explicitly.
+	t.Setenv("REQ_VAR", "present")
+	if err := os.WriteFile(path, []byte("req: \"${REQ_VAR:?must be set}\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var req struct {
+		Req string `yaml:"req"`
+	}
+	if err := LoadFile(path, &req); err != nil || req.Req != "present" {
+		t.Fatalf("set required var: err=%v got=%q", err, req.Req)
+	}
+	t.Setenv("REQ_VAR", "")
+	if err := LoadFile(path, &req); err == nil || !strings.Contains(err.Error(), "REQ_VAR") || !strings.Contains(err.Error(), "must be set") {
+		t.Fatalf("missing required var should error, got %v", err)
+	}
+	t.Setenv("SET_VAR", "val")
+	if err := os.WriteFile(path, []byte("bad: \"${SET_VAR-fallback}\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := LoadFile(path, &req); err == nil || !strings.Contains(err.Error(), "SET_VAR-fallback") {
+		t.Fatalf("unknown form should error naming expression, got %v", err)
+	}
+}

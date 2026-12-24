@@ -30,8 +30,13 @@ const TakeoverFile = ".devkit/takeover.json"
 // ignored after this.
 const TakeoverFresh = 15 * time.Second
 
+// TakeoverVersion is the schema version of TakeoverMarker shared with the CLI.
+const TakeoverVersion = 1
+
 // TakeoverMarker is what the tool writes.
 type TakeoverMarker struct {
+	// Version of the marker contract (1; 0 is accepted from older CLIs).
+	Version int `json:"version"`
 	// Service is the service the tool took over; the marker is only for it.
 	Service string `json:"service"`
 	// Tag is the developer's tag; requests carrying it reach this machine.
@@ -122,6 +127,10 @@ func Takeover() *TakeoverMarker {
 		var m TakeoverMarker
 		if err := json.Unmarshal(b, &m); err != nil || m.Service == "" || m.Env == "" {
 			takeoverNote = "marker unreadable or incomplete: " + path
+			return
+		}
+		if m.Version < 0 || m.Version > TakeoverVersion {
+			takeoverNote = fmt.Sprintf("marker version is %d, this kit-common expects %d (update devkit-common or devkit)", m.Version, TakeoverVersion)
 			return
 		}
 		if m.Service != filepath.Base(serviceDir) {

@@ -4,9 +4,10 @@
 // environment. The team has four: local.yaml is a developer's own machine,
 // dev.yaml the shared development server, uat.yaml and prod.yaml what their
 // names say. The environment comes from APP_ENV; it defaults to "local",
-// because a deployment always says where it is and a laptop never does. ${VAR} references inside the file are
-// expanded from the process environment before parsing, so secrets can stay
-// out of the repository.
+// because a deployment always says where it is and a laptop never does. ${VAR}
+// references inside scalar values are expanded from the process environment
+// after parsing the YAML structure, so secrets stay out of the repository and
+// quotes or backslashes in their values never corrupt the file.
 package config
 
 import (
@@ -59,8 +60,17 @@ func LoadFile(path string, out any) error {
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	expanded := os.Expand(string(data), Expand)
-	if err := yaml.Unmarshal([]byte(expanded), out); err != nil {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("config: parse %s: %w", path, err)
+	}
+	if doc.Kind == 0 {
+		return yaml.Unmarshal(data, out)
+	}
+	if err := expandNode(path, &doc); err != nil {
+		return err
+	}
+	if err := doc.Decode(out); err != nil {
 		return fmt.Errorf("config: parse %s: %w", path, err)
 	}
 	return nil
@@ -135,16 +145,120 @@ func available(dir string) string {
 	return strings.Join(names, ", ")
 }
 
-// Expand resolves one ${...} reference: "VAR" is the environment variable,
-// "VAR:-default" is the variable or, when it is unset or empty, the default.
-// Anything else (an unknown form) expands to the variable named by the text
-// before the first colon, so a typo does not silently become a literal.
+// Expand resolves one ${...} body: "VAR" is the environment variable,
+// "VAR:-default" is the variable or, when unset or empty, the default, and
+// "VAR:?message" returns the non-empty variable (LoadFile reports an error
+// when it is unset or empty, and rejects any other ${...} form).
 func Expand(key string) string {
-	if name, def, ok := strings.Cut(key, ":-"); ok {
-		if v := os.Getenv(name); v != "" {
-			return v
-		}
-		return def
+	val, err := expandExpr(key)
+	if err != nil {
+		return ""
 	}
-	return os.Getenv(key)
+	return val
+}
+
+func expandNode(path string, n *yaml.Node) error {
+	if n == nil {
+		return nil
+	}
+	if n.Kind == yaml.ScalarNode {
+		val, changed, err := expandScalar(n.Value)
+		if err != nil {
+			return fmt.Errorf("config: %s:%d: %w", path, n.Line, err)
+		}
+		if changed {
+			n.Value = val
+			if n.Style == 0 {
+				// Re-resolve plain unquoted scalars (numbers, bools) after expansion;
+				// quoted scalars keep !!str so secret strings never turn into bools or numbers.
+				n.Tag = ""
+			}
+		}
+	}
+	for _, child := range n.Content {
+		if err := expandNode(path, child); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func expandScalar(s string) (string, bool, error) {
+	if !strings.Contains(s, "${") {
+		return s, false, nil
+	}
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(s); {
+		j := strings.Index(s[i:], "${")
+		if j < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		b.WriteString(s[i : i+j])
+		start := i + j + 2
+		depth := 1
+		end := start
+		for end < len(s) && depth > 0 {
+			switch s[end] {
+			case '{':
+				if end > start && s[end-1] == '$' {
+					depth++
+				}
+			case '}':
+				depth--
+			}
+			if depth > 0 {
+				end++
+			}
+		}
+		if depth != 0 {
+			return "", false, fmt.Errorf("unclosed ${ in %q", s)
+		}
+		val, err := expandExpr(s[start:end])
+		if err != nil {
+			return "", false, err
+		}
+		b.WriteString(val)
+		changed = true
+		i = end + 1
+	}
+	return b.String(), changed, nil
+}
+
+func expandExpr(expr string) (string, error) {
+	nameLen := 0
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+		if !ok {
+			break
+		}
+		nameLen++
+	}
+	if nameLen == 0 {
+		return "", fmt.Errorf("invalid variable reference ${%s}", expr)
+	}
+	name, rest := expr[:nameLen], expr[nameLen:]
+	switch {
+	case rest == "":
+		return os.Getenv(name), nil
+	case strings.HasPrefix(rest, ":-"):
+		if v := os.Getenv(name); v != "" {
+			return v, nil
+		}
+		def, _, err := expandScalar(rest[2:])
+		return def, err
+	case strings.HasPrefix(rest, ":?"):
+		if v := os.Getenv(name); v != "" {
+			return v, nil
+		}
+		msg := strings.TrimSpace(rest[2:])
+		if msg == "" {
+			msg = "environment variable is required"
+		}
+		return "", fmt.Errorf("${%s}: %s", name, msg)
+	default:
+		return "", fmt.Errorf("unsupported expansion ${%s} (use ${%s}, ${%s:-default}, or ${%s:?message})", expr, name, name, name)
+	}
 }
