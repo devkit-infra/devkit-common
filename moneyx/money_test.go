@@ -3,6 +3,7 @@ package moneyx
 import (
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -168,4 +169,164 @@ func TestScale(t *testing.T) {
 	if Scale("chip") != 0 {
 		t.Error("register")
 	}
+}
+
+func TestAllocateSkipsZeroWeightsAndUsesLargestRemainder(t *testing.T) {
+	// Zero-weight shares must receive exact 0, never remainder units.
+	parts, err := MustParse("100.00", "USD").Allocate(0, 1, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantA := []string{"0.00", "33.34", "33.33", "33.33"}
+	for i, w := range wantA {
+		if parts[i].String() != w {
+			t.Errorf("part[%d] = %s, want %s", i, parts[i].String(), w)
+		}
+	}
+
+	parts, err = MustParse("0.05", "USD").Allocate(0, 0, 3, 3, 3, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantB := []string{"0.00", "0.00", "0.02", "0.01", "0.01", "0.01"}
+	for i, w := range wantB {
+		if parts[i].String() != w {
+			t.Errorf("B part[%d] = %s, want %s", i, parts[i].String(), w)
+		}
+	}
+
+	// Largest-remainder method: 0.01 split 1:3 gives exact 0.0025 and 0.0075,
+	// so the 1-cent remainder goes to index 1 (remainder 0.75 > 0.25), not index 0.
+	parts, err = MustParse("0.01", "USD").Allocate(1, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parts[0].String() != "0.00" || parts[1].String() != "0.01" {
+		t.Errorf("largest remainder (1, 3) on 0.01 = [%s, %s], want [0.00, 0.01]", parts[0], parts[1])
+	}
+
+	// Negative amounts preserve sum and skip zero weights too.
+	parts, err = MustParse("-100.00", "USD").Allocate(0, 1, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !parts[0].IsZero() || parts[1].String() != "-33.34" || parts[2].String() != "-33.33" || parts[3].String() != "-33.33" {
+		t.Errorf("negative allocate = %v", parts)
+	}
+
+	// All-zero and negative weights are still rejected.
+	if _, err := MustParse("10.00", "USD").Allocate(0, 0); err == nil {
+		t.Error("all-zero weights accepted")
+	}
+	if _, err := MustParse("10.00", "USD").Allocate(1, -1); err == nil {
+		t.Error("negative weight accepted")
+	}
+}
+
+func TestZeroValueAndNullJSONRoundTrip(t *testing.T) {
+	type Event struct {
+		Stake Money `json:"stake"`
+		Bonus Money `json:"bonus"`
+	}
+	ev := Event{Stake: MustParse("1.00", "USD")}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Event
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatalf("unmarshal own zero-value JSON %s: %v", b, err)
+	}
+	if !back.Stake.Equal(ev.Stake) || !back.Bonus.Equal(Money{}) {
+		t.Fatalf("round-trip mismatch: %+v", back)
+	}
+
+	// Explicit JSON null resets an existing Money to zero Money{}.
+	back.Bonus = MustParse("5.00", "USD")
+	if err := json.Unmarshal([]byte(`{"stake":{"amount":"1.00","currency":"USD"},"bonus":null}`), &back); err != nil {
+		t.Fatalf("unmarshal null: %v", err)
+	}
+	if !back.Bonus.Equal(Money{}) {
+		t.Errorf("null did not reset Money to zero: %+v", back.Bonus)
+	}
+
+	// Non-zero amount with empty currency is still rejected.
+	var m Money
+	if err := json.Unmarshal([]byte(`{"amount":"1.00","currency":""}`), &m); !errors.Is(err, ErrCurrency) {
+		t.Errorf("non-zero with empty currency: err = %v, want ErrCurrency", err)
+	}
+}
+
+func TestCurrencyFormatBoundsAndConcurrency(t *testing.T) {
+	// Valid 3..8 uppercase alphanumeric codes (case-insensitive input).
+	for _, good := range []string{"USD", "usdt", "USDC", "1INCH", "ABCDEFGH"} {
+		if _, err := Parse("1.5", good); err != nil {
+			t.Errorf("valid currency %q rejected: %v", good, err)
+		}
+	}
+	// Invalid currency codes.
+	for _, bad := range []string{"", "US", "ABCDEFGHI", "US D", "U$D", "美元", "US-D", "US_D"} {
+		if _, err := Parse("1.5", bad); !errors.Is(err, ErrCurrency) {
+			t.Errorf("invalid currency %q: err = %v, want ErrCurrency", bad, err)
+		}
+	}
+
+	// DECIMAL(24,8) integer-digit bound: up to 16 integer digits accepted, 17+ rejected.
+	if m, err := Parse("9999999999999999.99", "USD"); err != nil || m.String() != "9999999999999999.99" {
+		t.Errorf("16 integer digits: m=%v err=%v", m, err)
+	}
+	if m, err := Parse("-9999999999999999.99999999", "BTC"); err != nil || m.String() != "-9999999999999999.99999999" {
+		t.Errorf("negative 16 integer digits BTC: m=%v err=%v", m, err)
+	}
+	for _, badAmt := range []string{
+		"10000000000000000",
+		"-10000000000000000.00",
+		"9999999999999999999999999999999999",
+		"1e16",
+		"1e10000",
+		"1e10001",
+		"0x10",
+		"NaN",
+		"Inf",
+		"１２",
+		"1_000",
+	} {
+		if _, err := Parse(badAmt, "USD"); !errors.Is(err, ErrBadAmount) {
+			t.Errorf("Parse(%q): err = %v, want ErrBadAmount", badAmt, err)
+		}
+	}
+	if _, err := Parse("1e-10000", "USD"); !errors.Is(err, ErrScale) {
+		t.Errorf("Parse(1e-10000): err = %v, want ErrScale", err)
+	}
+
+	// FromDecimal enforces the bound after rounding (e.g. 9999999999999999.999 rounded up overflows 16 digits).
+	edge, _ := decimal.NewFromString("9999999999999999.999")
+	if _, err := FromDecimal(edge, "USD", RoundHalfUp); !errors.Is(err, ErrBadAmount) {
+		t.Errorf("FromDecimal rounding into 17 digits: err = %v, want ErrBadAmount", err)
+	}
+	if m, err := FromDecimal(edge, "USD", RoundDown); err != nil || m.String() != "9999999999999999.99" {
+		t.Errorf("FromDecimal RoundDown at 16 digits: m=%v err=%v", m, err)
+	}
+	if _, err := FromDecimal(decimal.New(1, 1_000_000_000), "USD", RoundHalfUp); !errors.Is(err, ErrBadAmount) {
+		t.Errorf("FromDecimal huge exponent: err = %v, want ErrBadAmount", err)
+	}
+	if m, err := FromDecimal(decimal.New(1, -1_000_000_000), "USD", RoundUp); err != nil || m.String() != "0.01" {
+		t.Errorf("FromDecimal tiny exponent RoundUp: m=%v err=%v", m, err)
+	}
+
+	// Concurrent RegisterCurrency and Scale must be race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func(i int) {
+			defer wg.Done()
+			RegisterCurrency("TOK"+string(rune('A'+i)), int32(i%8))
+		}(i)
+		go func(i int) {
+			defer wg.Done()
+			_ = Scale("TOK" + string(rune('A'+i)))
+			_ = Scale("USD")
+		}(i)
+	}
+	wg.Wait()
 }

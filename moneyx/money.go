@@ -42,7 +42,9 @@
 // Shapes: IDL common.Money {string amount, string currency}; JSON
 // {"amount":"12.34","currency":"USD"} (a string, so JavaScript never
 // touches it as a float); GORM embedded with a prefix, two columns
-// <name>_amount DECIMAL(24,8) and <name>_currency CHAR(3).
+// <name>_amount DECIMAL(24,8) (at most 16 integer digits and 8 decimals)
+// and <name>_currency CHAR(3) (override the column type to VARCHAR(8) or
+// CHAR(4) when storing 4–8 character codes such as USDT).
 //
 // 金额的唯一表示：货币主单位的小数（"12.34"）加 ISO 4217 货币码，由 shopspring/decimal
 // 保证精确，舍入只在唯一可能出现小数的地方（乘比例）按指定模式做一次。
@@ -66,10 +68,15 @@
 package moneyx
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
+	"regexp"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/shopspring/decimal"
 )
@@ -77,6 +84,12 @@ import (
 // Money is a decimal amount in a currency's major unit. The fields are
 // exported for GORM (embed with a prefix) and JSON; never compare two
 // Money with ==, use Equal or Cmp.
+//
+// Note on GORM schema: Amount maps to DECIMAL(24,8) (up to 16 integer digits,
+// enforced by Parse and FromDecimal), and Currency defaults to CHAR(3) for
+// ISO 4217 codes. Tables that store 4–8 character asset codes (such as USDT
+// or USDC) must declare an explicit column type (for example `type:varchar(8)`
+// or `type:char(4)`) rather than using the default CHAR(3) tag.
 type Money struct {
 	Amount   decimal.Decimal `json:"amount" gorm:"column:amount;type:decimal(24,8)"`
 	Currency string          `json:"currency" gorm:"column:currency;type:char(3)"`
@@ -109,67 +122,157 @@ var (
 	ErrCurrency = errors.New("moneyx: bad currency")
 )
 
+const maxIntegerDigits = 16
+
+var (
+	currencyRE = regexp.MustCompile(`^[A-Z0-9]{3,8}$`)
+	// maxAbsAmount is 10^16: the exclusive upper bound on |amount| for DECIMAL(24,8).
+	maxAbsAmount = decimal.New(1, maxIntegerDigits)
+)
+
 // scales lists the ISO 4217 currencies whose minor unit is not 2 decimals
 // (the complete exception list of the standard; everything else is 2),
-// plus the crypto assets the platform settles.
-var scales = map[string]int32{
-	"BIF": 0, "CLP": 0, "DJF": 0, "GNF": 0, "ISK": 0, "JPY": 0, "KMF": 0, "KRW": 0, "PYG": 0,
-	"RWF": 0, "UGX": 0, "UYI": 0, "VND": 0, "VUV": 0, "XAF": 0, "XOF": 0, "XPF": 0,
-	"BHD": 3, "IQD": 3, "JOD": 3, "KWD": 3, "LYD": 3, "OMR": 3, "TND": 3,
-	"CLF": 4, "UYW": 4,
-	"BTC": 8, "ETH": 8, "USDT": 6, "USDC": 6,
-}
+// plus the crypto assets the platform settles. Guarded by scalesMu.
+var (
+	scalesMu sync.RWMutex
+	scales   = map[string]int32{
+		"BIF": 0, "CLP": 0, "DJF": 0, "GNF": 0, "ISK": 0, "JPY": 0, "KMF": 0, "KRW": 0, "PYG": 0,
+		"RWF": 0, "UGX": 0, "UYI": 0, "VND": 0, "VUV": 0, "XAF": 0, "XOF": 0, "XPF": 0,
+		"BHD": 3, "IQD": 3, "JOD": 3, "KWD": 3, "LYD": 3, "OMR": 3, "TND": 3,
+		"CLF": 4, "UYW": 4,
+		"BTC": 8, "ETH": 8, "USDT": 6, "USDC": 6,
+	}
+)
 
 // Scale is the number of decimals of the currency's smallest unit: 2 for
 // USD, 0 for JPY, 3 for KWD, 8 for BTC. Unknown codes use 2.
 func Scale(currency string) int32 {
-	if s, ok := scales[strings.ToUpper(currency)]; ok {
+	code := strings.ToUpper(strings.TrimSpace(currency))
+	scalesMu.RLock()
+	s, ok := scales[code]
+	scalesMu.RUnlock()
+	if ok {
 		return s
 	}
 	return 2
 }
 
 // RegisterCurrency adds or changes a currency's scale (a new crypto asset,
-// a platform-specific unit). Call it at start-up.
+// a platform-specific unit; code must match ^[A-Z0-9]{3,8}$ and scale 0..8).
+// Call it at start-up; safe for concurrent readers of Scale.
 func RegisterCurrency(code string, scale int32) {
-	scales[strings.ToUpper(code)] = scale
+	c, err := normCurrency(code)
+	if err != nil {
+		panic(err)
+	}
+	if scale < 0 || scale > 8 {
+		panic(fmt.Sprintf("moneyx: scale %d for %s must be between 0 and 8", scale, c))
+	}
+	scalesMu.Lock()
+	scales[c] = scale
+	scalesMu.Unlock()
 }
 
 func normCurrency(c string) (string, error) {
 	c = strings.ToUpper(strings.TrimSpace(c))
-	if len(c) < 3 || len(c) > 8 {
+	if !currencyRE.MatchString(c) {
 		return "", fmt.Errorf("%w: %q", ErrCurrency, c)
 	}
 	return c, nil
 }
 
+// checkMagnitude fast-rejects extreme exponents before decimal rescaling can
+// allocate giant big.Ints, and reports whether 0 < |d| < 10^-20 (tiny).
+func checkMagnitude(d decimal.Decimal) (tiny bool, ok bool) {
+	if d.IsZero() {
+		return false, true
+	}
+	exp := int64(d.Exponent())
+	if exp >= maxIntegerDigits {
+		return false, false
+	}
+	bits := int64(d.Coefficient().BitLen())
+	// |coeff| < 2^bits <= 10^bits; if bits + exp < -20, 0 < |d| < 10^-20.
+	if bits+exp < -20 {
+		return true, true
+	}
+	// |coeff| >= 2^(bits-1); log10(2) > 0.301029995, so floor((bits-1)*301/1000) <= floor(log10(|coeff|)).
+	minDigits := ((bits - 1) * 301) / 1000
+	if minDigits+exp >= maxIntegerDigits {
+		return false, false
+	}
+	return false, true
+}
+
+func fitsColumn(d decimal.Decimal) bool {
+	return d.Abs().LessThan(maxAbsAmount)
+}
+
 // FromDecimal makes a Money from a decimal, rounding to the currency's
 // scale with mode. This is the one way a value with more decimals than
-// the currency becomes a Money: the end of a calculation.
+// the currency becomes a Money: the end of a calculation. Amounts whose
+// rounded magnitude exceeds DECIMAL(24,8) (16 integer digits) return
+// ErrBadAmount.
 func FromDecimal(d decimal.Decimal, currency string, mode Rounding) (Money, error) {
 	c, err := normCurrency(currency)
 	if err != nil {
 		return Money{}, err
 	}
-	return Money{Amount: round(d, Scale(c), mode), Currency: c}, nil
+	scale := Scale(c)
+	tiny, ok := checkMagnitude(d)
+	if !ok {
+		return Money{}, fmt.Errorf("%w: amount exceeds %d integer digits", ErrBadAmount, maxIntegerDigits)
+	}
+	var r decimal.Decimal
+	if tiny {
+		if mode == RoundUp {
+			r = decimal.New(1, -scale)
+			if d.IsNegative() {
+				r = r.Neg()
+			}
+		} else {
+			r = decimal.Zero
+		}
+	} else {
+		r = round(d, scale, mode)
+	}
+	if !fitsColumn(r) {
+		return Money{}, fmt.Errorf("%w: %s exceeds %d integer digits", ErrBadAmount, r.String(), maxIntegerDigits)
+	}
+	return Money{Amount: r, Currency: c}, nil
 }
 
 // Parse reads "12.34" (or "12", "-0.5") in the currency's major unit.
 // More decimals than the currency has is ErrScale: input is never rounded
-// silently; round on purpose with FromDecimal if that is wanted.
+// silently; round on purpose with FromDecimal if that is wanted. Amounts
+// with more than 16 integer digits (the DECIMAL(24,8) bound) return
+// ErrBadAmount.
 func Parse(amount, currency string) (Money, error) {
 	c, err := normCurrency(currency)
 	if err != nil {
 		return Money{}, err
 	}
-	d, err := decimal.NewFromString(strings.TrimSpace(amount))
+	trimmed := strings.TrimSpace(amount)
+	d, err := decimal.NewFromString(trimmed)
 	if err != nil {
 		return Money{}, fmt.Errorf("%w: %q", ErrBadAmount, amount)
 	}
-	if -d.Exponent() > Scale(c) && !d.Equal(d.Truncate(Scale(c))) {
-		return Money{}, fmt.Errorf("%w: %q has more than %d decimals for %s", ErrScale, amount, Scale(c), c)
+	scale := Scale(c)
+	tiny, ok := checkMagnitude(d)
+	if !ok {
+		return Money{}, fmt.Errorf("%w: %q exceeds %d integer digits", ErrBadAmount, amount, maxIntegerDigits)
 	}
-	return Money{Amount: d.Truncate(Scale(c)), Currency: c}, nil
+	if tiny {
+		return Money{}, fmt.Errorf("%w: %q has more than %d decimals for %s", ErrScale, amount, scale, c)
+	}
+	if -d.Exponent() > scale && !d.Equal(d.Truncate(scale)) {
+		return Money{}, fmt.Errorf("%w: %q has more than %d decimals for %s", ErrScale, amount, scale, c)
+	}
+	trunc := d.Truncate(scale)
+	if !fitsColumn(trunc) {
+		return Money{}, fmt.Errorf("%w: %q exceeds %d integer digits", ErrBadAmount, amount, maxIntegerDigits)
+	}
+	return Money{Amount: trunc, Currency: c}, nil
 }
 
 // MustParse is Parse for constants in code and tests; it panics on error.
@@ -315,37 +418,62 @@ func (m Money) Split(n int) ([]Money, error) {
 	return out, nil
 }
 
-// Allocate shares m by weights (commission tiers 70/20/10), exact, with
-// the rounding remainder going to the first parts.
+// Allocate shares m by weights (commission tiers 70/20/10), exact, distributing
+// any remainder minor units among positive-weight shares only using the
+// largest-remainder method (ties broken by original index).
 func (m Money) Allocate(weights ...int64) ([]Money, error) {
-	var total int64
+	total := new(big.Int)
 	for _, w := range weights {
 		if w < 0 {
 			return nil, errors.New("moneyx: negative weight")
 		}
-		total += w
+		total.Add(total, big.NewInt(w))
 	}
-	if total == 0 {
+	if total.Sign() == 0 {
 		return nil, errors.New("moneyx: zero weights")
 	}
+
 	scale := Scale(m.Currency)
-	unit := decimal.New(1, -scale)
+	minor := m.Amount.Truncate(scale).Shift(scale).BigInt()
+	neg := minor.Sign() < 0
+	absMinor := new(big.Int).Abs(minor)
+
+	type remainder struct {
+		idx int
+		rem *big.Int
+	}
 	out := make([]Money, len(weights))
-	sum := decimal.Zero
+	var cands []remainder
+	remSum := new(big.Int)
 	for i, w := range weights {
-		part := m.Amount.Mul(decimal.NewFromInt(w)).Div(decimal.NewFromInt(total)).Truncate(scale)
-		out[i] = Money{Amount: part, Currency: m.Currency}
-		sum = sum.Add(part)
+		if w == 0 {
+			out[i] = Money{Amount: decimal.Zero, Currency: m.Currency}
+			continue
+		}
+		num := new(big.Int).Mul(absMinor, big.NewInt(w))
+		quo, rem := new(big.Int), new(big.Int)
+		quo.QuoRem(num, total, rem)
+		if neg {
+			quo.Neg(quo)
+		}
+		out[i] = Money{Amount: decimal.NewFromBigInt(quo, -scale), Currency: m.Currency}
+		cands = append(cands, remainder{idx: i, rem: rem})
+		remSum.Add(remSum, rem)
 	}
-	rem := m.Amount.Sub(sum)
-	step := unit
-	if rem.IsNegative() {
-		step = unit.Neg()
-		rem = rem.Neg()
-	}
-	units := rem.Div(unit).IntPart()
-	for i := int64(0); i < units && int(i) < len(out); i++ {
-		out[i].Amount = out[i].Amount.Add(step)
+
+	units := int(new(big.Int).Quo(remSum, total).Int64())
+	if units > 0 {
+		sort.SliceStable(cands, func(i, j int) bool {
+			return cands[i].rem.Cmp(cands[j].rem) > 0
+		})
+		step := decimal.New(1, -scale)
+		if neg {
+			step = step.Neg()
+		}
+		for i := 0; i < units && i < len(cands); i++ {
+			idx := cands[i].idx
+			out[idx].Amount = out[idx].Amount.Add(step)
+		}
 	}
 	return out, nil
 }
@@ -373,16 +501,49 @@ func (m Money) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON reads the same form (the amount may also arrive as a JSON
-// number); a missing currency or too many decimals is an error.
+// number); JSON null and zero-valued Money (zero amount with an empty currency,
+// such as the output of MarshalJSON on Money{}) unmarshal to Money{}; any
+// non-zero amount without a valid currency or with too many decimals is an error.
 func (m *Money) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*m = Money{}
+		return nil
+	}
 	var p struct {
 		Amount   json.RawMessage `json:"amount"`
 		Currency string          `json:"currency"`
 	}
-	if err := json.Unmarshal(b, &p); err != nil {
+	if err := json.Unmarshal(trimmed, &p); err != nil {
 		return err
 	}
-	amount := strings.Trim(string(p.Amount), `"`)
+	rawAmt := bytes.TrimSpace(p.Amount)
+	var amount string
+	switch {
+	case len(rawAmt) == 0 || bytes.Equal(rawAmt, []byte("null")):
+		amount = ""
+	case rawAmt[0] == '"':
+		if err := json.Unmarshal(rawAmt, &amount); err != nil {
+			return err
+		}
+	default:
+		amount = string(rawAmt)
+	}
+	if strings.TrimSpace(p.Currency) == "" {
+		if strings.TrimSpace(amount) == "" {
+			*m = Money{}
+			return nil
+		}
+		d, err := decimal.NewFromString(strings.TrimSpace(amount))
+		if err != nil {
+			return fmt.Errorf("%w: %q", ErrBadAmount, amount)
+		}
+		if d.IsZero() {
+			*m = Money{}
+			return nil
+		}
+		return fmt.Errorf("%w: %q", ErrCurrency, p.Currency)
+	}
 	parsed, err := Parse(amount, p.Currency)
 	if err != nil {
 		return err
