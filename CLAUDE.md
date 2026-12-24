@@ -348,8 +348,14 @@ same way.
   in data. GORM: `SkipDefaultTransaction`, `NowFunc` UTC, the DSN pins
   parseTime/loc=UTC/time_zone/utf8mb4 and timeouts, `zlogger` bridges GORM's
   logger to `zlog.Ctx(ctx)` (debug / slow warn / error, `ErrRecordNotFound` is
-  not an error), `gorm.io/plugin/opentelemetry` makes each statement a span
-  (`WithoutMetrics`, `WithoutQueryVariables`). `gorm.Open` dials by itself, so a
+  not an error), `traceStatements` (tracing.go) makes each statement a span,
+  named `<operation> <table>`, with the statement and never its values. It
+  replaced `gorm.io/plugin/opentelemetry` on 2026-12-24, whose names and
+  attributes it kept (compared span by span on 20 kinds of statement): that
+  plugin imports the ClickHouse and PostgreSQL drivers unconditionally, which
+  linked 52 packages into every service and had pgx and ch-go to be raised
+  for their vulnerabilities. Do not bring it back for a feature: it is six
+  pairs of callbacks. `gorm.Open` dials by itself, so a
   database that is down fails at "connect to", not at the ping; both carry the
   same `hint`. `TestAgainstMySQL` needs `MYSQL_TEST_DSN_ROOT` on any TCP
   address and account, which it parses (ParseDSN) and writes into its
@@ -376,7 +382,7 @@ same way.
   `config.IsLocal()` and not in takeover mode (the `httpx` `debug` rule),
   with a WARN either way. `maskValues` replaces the value MySQL quotes in
   1062 / 1366 / 1292 texts in the *logged copy* of the error (greedy
-  regexes, the value may hold quotes); the error returned to the caller is
+  regexes, the value may hold quotes) and in the span's; the error returned to the caller is
   never touched, services match on its text. `MaskValues(text)` is the same
   for code that has only the text. `logvalues_test.go` runs every
   statement shape on a DryRun handle; the duplicate-key case is a subtest of
@@ -943,8 +949,3 @@ same way.
   standard library is the Go patch version of the machine, not this module.
   v0.83.1 (2026-12-18) raised x/net, brotli, klauspost/compress, pgx and ch-go
   for that reason, after a project found them on its own services.
-- `github.com/ClickHouse/ch-go` and `github.com/ClickHouse/clickhouse-go/v2`
-  go up together. Both are indirect (gorm.io/plugin/opentelemetry imports
-  gorm.io/driver/clickhouse, nothing here talks to ClickHouse): ch-go v0.65.0
-  changed its `compress` package and clickhouse-go v2.30.0 no longer compiles
-  against it; v2.32.0 is the first that requires ch-go v0.65.0.

@@ -25,7 +25,6 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
-	"gorm.io/plugin/opentelemetry/tracing"
 
 	"github.com/sezznaw/devkit-common/config"
 	"github.com/sezznaw/devkit-common/zlog"
@@ -298,7 +297,7 @@ func Open(ctx context.Context, t Target, cfg Config) (*gorm.DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("mysqlx: ping %s/%s as %s: %w%s", t.Addr, t.DB, t.User, err, hint)
 	}
-	if err := db.Use(tracing.NewPlugin(tracing.WithoutMetrics(), tracing.WithoutQueryVariables())); err != nil {
+	if err := traceStatements(db); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("mysqlx: tracing: %w", err)
 	}
@@ -389,7 +388,7 @@ func nonZero(v, def int) int {
 //
 // No record carries a bound value: the statement keeps its placeholders
 // (values) and MySQL's error text loses the value it quotes (maskValues).
-// The same rule as the tracing plugin's WithoutQueryVariables. Bound values
+// The same rule holds for the spans (traceStatements). Bound values
 // are a callback's signed body, a payer's name, a phone number, an
 // authenticator seed; a failed statement is logged at error in every
 // environment.
@@ -481,7 +480,7 @@ func MaskValues(text string) string {
 	return text
 }
 
-// maskValues is err for the log: when it is (or wraps) an error
+// maskValues is err for the log and the spans: when it is (or wraps) an error
 // of the MySQL server, the same text without the values the server quoted.
 // Only a copy: the caller keeps the driver's error, which code matches on
 // (errors.As for the number, the text for the key).
@@ -490,7 +489,7 @@ func maskValues(err error) error {
 	if !errors.As(err, &me) {
 		return err
 	}
-	if err == error(me) { // not wrapped: the copy is of the same type
+	if err == error(me) { // not wrapped: the copy is of the same type, which a span names
 		masked := *me
 		masked.Message = MaskValues(me.Message)
 		return &masked
