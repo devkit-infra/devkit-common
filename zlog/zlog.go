@@ -107,7 +107,8 @@ type Options struct {
 	// Buffer collects output in memory and writes it in larger pieces. Off
 	// unless Size is set.
 	Buffer Buffer `yaml:"buffer"`
-	// MaxFieldBytes cuts the message and every field value that is longer.
+	// MaxFieldBytes cuts the message and every field value that is longer, of
+	// whatever kind; what was cut ends in "...(truncated, 90112 bytes)".
 	// Container runtimes split lines of more than 16 KB, after which a
 	// collector no longer sees one JSON object. 0 means no limit.
 	MaxFieldBytes int `yaml:"max_field_bytes"`

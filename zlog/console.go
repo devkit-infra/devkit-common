@@ -174,10 +174,12 @@ func (e *consoleEncoder) str(s string) {
 	}
 }
 
-// asJSON writes arrays, objects and values zap has no typed field for.
+// asJSON writes arrays, objects and values zap has no typed field for. The key
+// comes after the encoding, which can panic: see AddReflected.
 func (e *consoleEncoder) asJSON(k string, v any) {
+	b, err := json.Marshal(v)
 	e.key(k)
-	if b, err := json.Marshal(v); err == nil {
+	if err == nil {
 		e.buf.Write(b)
 	} else {
 		e.str(fmt.Sprintf("%+v", v))
@@ -202,7 +204,8 @@ func (e *consoleEncoder) AddObject(k string, v zapcore.ObjectMarshaler) error {
 	return nil
 }
 
-func (e *consoleEncoder) AddReflected(k string, v any) error {
+func (e *consoleEncoder) AddReflected(k string, v any) (err error) {
+	defer panicToError(&err)
 	if b, ok := v.(Blocker); ok {
 		if text := b.LogBlock(e.color); text != "" {
 			e.block(k, text)

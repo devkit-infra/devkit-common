@@ -2,11 +2,15 @@ package zlog
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
+	"math"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -16,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"gopkg.in/yaml.v3"
 )
@@ -385,6 +390,140 @@ func TestMaxFieldBytes(t *testing.T) {
 		t.Error("the default must not cut anything")
 	}
 }
+
+// The limit is there for the length of the line, so no kind of value may get
+// past it: slices, bytes and the long form of an error once did.
+func TestMaxFieldBytesCutsEveryKind(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	big := strings.Repeat("x", 5000)
+	for name, f := range map[string]Field{
+		"string":        Str("v", big),
+		"stringer":      Any("v", bytes.NewBufferString(big)),
+		"struct":        Any("v", struct{ Body string }{big}),
+		"map":           Any("v", map[string]string{"k": big}),
+		"[]byte":        Any("v", []byte(big)),
+		"[]string":      Any("v", slices.Repeat([]string{"item"}, 1000)),
+		"[]int64":       Any("v", make([]int64, 5000)),
+		"[]float64":     Any("v", slices.Repeat([]float64{math.NaN()}, 1000)),
+		"[]error":       Any("v", []error{errors.New(big)}),
+		"object":        Any("v", []zap.Field{zap.String("a", big)}),
+		"error":         Err(errors.New(big)),
+		"verbose error": Err(verboseError{"save failed", big}),
+	} {
+		for _, format := range []string{FormatJSON, FormatConsole} {
+			var buf bytes.Buffer
+			New(Options{Format: format, Output: &buf, MaxFieldBytes: 100}).Info("m", f)
+			if got := buf.String(); len(got) > 500 || !strings.Contains(got, "...(truncated, ") {
+				t.Errorf("%s, %s: %d bytes: %.300s", name, format, len(got), got)
+			}
+		}
+	}
+
+	// What was cut says how long it was, and bytes stay decodable as far as they go.
+	var buf bytes.Buffer
+	l := New(Options{Format: "json", Output: &buf, MaxFieldBytes: 100})
+	l.Error("m", Any("body", []byte(big)), Err(verboseError{"save failed", big}))
+	var rec struct{ Body, Err, ErrVerbose string }
+	if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
+		t.Fatalf("%v: %s", err, buf.String())
+	}
+	body, cut := strings.CutSuffix(rec.Body, "...(truncated, 5000 bytes)")
+	if raw, err := base64.StdEncoding.DecodeString(body); !cut || err != nil || string(raw) != big[:75] {
+		t.Errorf("body = %q, %v", rec.Body, err)
+	}
+	if rec.Err != "save failed" || rec.ErrVerbose != big[:100]+"...(truncated, 5000 bytes)" {
+		t.Errorf("err = %q, errVerbose = %q", rec.Err, rec.ErrVerbose)
+	}
+}
+
+type verboseError struct{ msg, stack string }
+
+func (e verboseError) Error() string { return e.msg }
+func (e verboseError) Format(s fmt.State, verb rune) {
+	if s.Flag('+') {
+		io.WriteString(s, e.stack)
+		return
+	}
+	io.WriteString(s, e.msg)
+}
+
+// What fits is written as it is without a limit, whatever kind it is.
+func TestMaxFieldBytesLeavesTheRestAlone(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	fields := []Field{
+		Any("bytes", []byte("abc")), Any("ids", []int64{1, 2}), Any("waits", []time.Duration{1500 * time.Millisecond}),
+		Any("rates", []float64{math.NaN()}), Any("errs", []error{errors.New("boom")}), Any("none", nil),
+		Any("req", struct{ A time.Duration }{time.Second}), Err(verboseError{"save failed", "main.save\n\tsave.go:12"}),
+	}
+	for _, format := range []string{FormatJSON, FormatConsole} {
+		var records [2]string
+		for i, limit := range []int{0, 1000} {
+			var buf bytes.Buffer
+			New(Options{Format: format, Output: &buf, MaxFieldBytes: limit}).Info("m", fields...)
+			_, records[i], _ = strings.Cut(buf.String(), "options_test.go")
+		}
+		if records[0] != records[1] {
+			t.Errorf("%s:\nwithout %s\nwith    %s", format, records[0], records[1])
+		}
+	}
+}
+
+// A log call must survive the value it is given: an error that is a nil pointer
+// panics in Error, and with a limit it was this package that called it.
+func TestValueThatPanics(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	var noError *pointerError
+	var noURL *url.URL
+	for name, c := range map[string]struct {
+		field Field
+		want  string
+	}{
+		"nil pointer as an error":     {Err(noError), "<nil>"},
+		"nil pointer as a stringer":   {Any("v", noURL), "<nil>"},
+		"String":                      {Any("v", panicking{}), "PANIC=boom"},
+		"MarshalJSON":                 {Any("v", panickingJSON{}), "PANIC=boom"},
+		"MarshalJSON of an element":   {Any("v", []panickingJSON{{}}), "PANIC=boom"},
+		"LogBlock":                    {Any("v", panickingBlock{}), "PANIC=boom"},
+		"an error among other errors": {Any("v", []error{noError}), "nil"}, // the console has it as JSON, "<" escaped
+	} {
+		for _, format := range []string{FormatJSON, FormatConsole} {
+			if name == "LogBlock" && format == FormatJSON {
+				continue // only the console asks for the lines
+			}
+			for _, limit := range []int{0, 8192} {
+				var buf bytes.Buffer
+				New(Options{Format: format, Output: &buf, MaxFieldBytes: limit}).Error("save failed", c.field, Int("uid", 7))
+				if got := buf.String(); !strings.Contains(got, c.want) || !strings.Contains(got, "save failed") || !strings.Contains(got, "uid") {
+					t.Errorf("%s, %s, limit %d: %q", name, format, limit, got)
+				}
+			}
+		}
+	}
+
+	// The same from a dependency that logs through log/slog.
+	var buf bytes.Buffer
+	defer SetDefault(New(Options{Format: "json", Output: &buf, MaxFieldBytes: 8192}))()
+	slog.New(slogHandler{}).Error("dependency failed", "err", noError)
+	if !strings.Contains(buf.String(), `"err":"<nil>"`) {
+		t.Errorf("slog: %q", buf.String())
+	}
+}
+
+type pointerError struct{ msg string }
+
+func (e *pointerError) Error() string { return e.msg }
+
+type panicking struct{}
+
+func (panicking) String() string { panic("boom") }
+
+type panickingJSON struct{}
+
+func (panickingJSON) MarshalJSON() ([]byte, error) { panic("boom") }
+
+type panickingBlock struct{}
+
+func (panickingBlock) LogBlock(bool) string { panic("boom") }
 
 func TestOptionsFromYAML(t *testing.T) {
 	var o Options

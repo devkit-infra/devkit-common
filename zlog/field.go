@@ -1,10 +1,13 @@
 package zlog
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 	"unsafe"
@@ -163,8 +166,10 @@ func clip(s string, max int) string {
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + "...(truncated, " + strconv.Itoa(len(s)) + " bytes)"
+	return s[:cut] + truncated(len(s))
 }
+
+func truncated(size int) string { return "...(truncated, " + strconv.Itoa(size) + " bytes)" }
 
 func (c *core) clip(msg string) string {
 	if c.maxField <= 0 {
@@ -176,23 +181,46 @@ func (c *core) clip(msg string) string {
 // clipField limits the kinds of field that can be of any size. A value that is
 // written as JSON is encoded here to find out, and handed on in that form so
 // that it is not encoded twice.
-func clipField(z zap.Field, max int) zap.Field {
+//
+// Finding out runs the value's own Error, String or MarshalJSON, which can
+// panic: the usual one is a nil pointer inside an error that is not nil. A log
+// call must not, so such a field goes on as it came, and the record has what it
+// has without a limit, "<nil>" or "PANIC=...".
+func clipField(z zap.Field, max int) (out zap.Field) {
+	defer func() {
+		if recover() != nil {
+			out = z
+		}
+	}()
 	switch z.Type {
 	case zapcore.StringType:
 		z.String = clip(z.String, max)
-	case zapcore.ByteStringType:
-		if b, ok := z.Interface.([]byte); ok && len(b) > max {
-			return zap.String(z.Key, clip(string(b), max))
+	case zapcore.BinaryType:
+		// Written as base64, four characters for three bytes.
+		if b := z.Interface.([]byte); base64.StdEncoding.EncodedLen(len(b)) > max {
+			return zap.String(z.Key, base64.StdEncoding.EncodeToString(b[:max/4*3])+truncated(len(b)))
 		}
 	case zapcore.ErrorType:
-		if err, ok := z.Interface.(error); ok && err != nil && len(err.Error()) > max {
-			return zap.String(z.Key, clip(err.Error(), max))
+		err := z.Interface.(error)
+		msg := err.Error()
+		if len(msg) > max {
+			return zap.String(z.Key, clip(msg, max))
+		}
+		// zap adds "errVerbose" for an error that has a longer form, usually
+		// one with the stack of every place that wrapped it.
+		if _, ok := err.(fmt.Formatter); ok {
+			if verbose := fmt.Sprintf("%+v", err); len(verbose) > max {
+				z.Interface = clippedError{msg, clip(verbose, max)}
+			}
 		}
 	case zapcore.StringerType:
-		if s, ok := z.Interface.(fmt.Stringer); ok && s != nil {
-			if str := s.String(); len(str) > max {
-				return zap.String(z.Key, clip(str, max))
-			}
+		if str := z.Interface.(fmt.Stringer).String(); len(str) > max {
+			return zap.String(z.Key, clip(str, max))
+		}
+	case zapcore.ArrayMarshalerType, zapcore.ObjectMarshalerType:
+		// Encoded only to be measured: the console writes these its own way.
+		if text := fieldJSON(z); len(text) > max {
+			return zap.String(z.Key, clip(text, max))
 		}
 	case zapcore.ReflectType:
 		b, err := json.Marshal(z.Interface)
@@ -208,6 +236,33 @@ func clipField(z zap.Field, max int) zap.Field {
 		z.Interface = json.RawMessage(b)
 	}
 	return z
+}
+
+// clippedError is an error whose long form is over the limit and whose message
+// is not.
+type clippedError struct{ msg, verbose string }
+
+func (e clippedError) Error() string              { return e.msg }
+func (e clippedError) Format(s fmt.State, _ rune) { io.WriteString(s, e.verbose) }
+
+// valueEncoder writes a field the way a JSON record does, and nothing else.
+var valueEncoder = func() zapcore.Encoder {
+	c := jsonEncoderConfig()
+	c.LevelKey, c.MessageKey, c.SkipLineEnding = "", "", true
+	return zapcore.NewJSONEncoder(c)
+}()
+
+// fieldJSON returns the value of a field as a JSON record has it. It is zap's
+// encoder that is asked, because json.Marshal refuses values zap can write (NaN)
+// and writes others differently (a duration).
+func fieldJSON(z zap.Field) string {
+	z.Key = ""
+	buf, err := valueEncoder.EncodeEntry(zapcore.Entry{}, []zap.Field{z})
+	if err != nil {
+		return ""
+	}
+	defer buf.Free()
+	return strings.TrimSuffix(strings.TrimPrefix(buf.String(), `{"":`), "}")
 }
 
 type integer interface {

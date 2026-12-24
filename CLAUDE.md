@@ -96,6 +96,19 @@ same way.
     leaves it as it is instead of pre-encoding it to `json.RawMessage`, or the
     console could no longer ask it for its lines. It must not be a Stringer or
     an error: `zap.Any` would write those as a string.
+  - *A log call never panics because of a value*, and the limit
+    (`max_field_bytes`) changes nothing about that. `clipField` measures a
+    value by calling its own `Error`, `String` or `MarshalJSON`, before zap
+    and its recover: until 2026-12-24 a nil pointer in an error that is not nil
+    was `<nil>` on a laptop (no limit) and a panic in dev, uat and prod (8192).
+    It recovers and hands the field on unchanged, so that zap writes what it
+    writes without a limit. zap does not recover from a `MarshalJSON`, with or
+    without a limit: `reflectedEncoder` (JSON) and `AddReflected` (console) do.
+    `TestValueThatPanics` has every case in both formats, with and without the
+    limit. Every kind of value is cut (`TestMaxFieldBytesCutsEveryKind`): bytes
+    as base64 that still decodes, arrays and objects measured with zap's JSON
+    encoder (`fieldJSON`) and handed on as they came when they fit, because the
+    console writes those its own way, and the `errVerbose` zap adds.
   - *Cost.* `core.log` checks the level before converting fields, so a call
     below the level allocates nothing; otherwise cost equals raw zap
     (benchmarks in the test file).
