@@ -334,9 +334,9 @@ mysql:
   set `mysql.log_values: true` in `conf/local.yaml`: it is honoured on a
   developer's own machine only (`APP_ENV` local and not in takeover mode,
   whose data is the shared database's) and ignored with a warning anywhere
-  else. What the framework cannot cover: a handler that logs an error
-  itself, and values concatenated into the statement's text instead of
-  bound.
+  else. What the framework cannot cover: a handler that logs an error itself
+  (`mysqlx.MaskValues(err.Error())` is the text without the value), and
+  values concatenated into the statement's text instead of bound.
 - **A laptop on a database that is not on it gets a WARN** (source static,
   an address that is not loopback, `APP_ENV` not set), the same kind of
   reminder as "a laptop does not register in the shared Nacos".
