@@ -72,13 +72,14 @@ func newGuard(name string, p Provider, next http.RoundTripper) *guard {
 	}
 	if f := p.breakerFailures(); f > 0 {
 		g.cb = gobreaker.NewCircuitBreaker[*http.Response](gobreaker.Settings{
-			Name:        name,
-			MaxRequests: 1, // half-open: one probe
-			Timeout:     p.BreakerOpenFor.Or(defaultBreakerOpenFor),
-			ReadyToTrip: func(c gobreaker.Counts) bool { return c.ConsecutiveFailures >= uint32(f) },
-			IsSuccessful: func(err error) bool {
-				var fe *failedStatus
-				return err == nil || !errors.As(err, &fe) && !isNetworkError(err)
+			Name:         name,
+			MaxRequests:  1, // half-open: one probe
+			Timeout:      p.BreakerOpenFor.Or(defaultBreakerOpenFor),
+			ReadyToTrip:  func(c gobreaker.Counts) bool { return c.ConsecutiveFailures >= uint32(f) },
+			IsSuccessful: func(err error) bool { return err == nil },
+			IsExcluded: func(err error) bool {
+				var cc *callerCanceled
+				return errors.As(err, &cc) || errors.Is(err, ErrPrivateHost) || errors.Is(err, ErrNoSigner)
 			},
 			OnStateChange: func(_ string, from, to gobreaker.State) {
 				metricsx.HTTPClientBreakerState.WithLabelValues(name).Set(float64(to))
@@ -100,6 +101,14 @@ type failedStatus struct{ resp *http.Response }
 
 func (f *failedStatus) Error() string { return "status " + f.resp.Status }
 
+// callerCanceled tags a failure where the caller's own context was already
+// canceled (as opposed to http.Client.Timeout, which sets DeadlineExceeded or
+// closes req.Cancel without setting context.Canceled on req.Context()).
+type callerCanceled struct{ err error }
+
+func (c *callerCanceled) Error() string { return c.err.Error() }
+func (c *callerCanceled) Unwrap() error { return c.err }
+
 func (g *guard) RoundTrip(req *http.Request) (*http.Response, error) {
 	if g.sem != nil {
 		select {
@@ -115,15 +124,24 @@ func (g *guard) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	resp, err := g.cb.Execute(func() (*http.Response, error) {
 		resp, err := g.next.RoundTrip(req)
-		if err == nil && (resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests) {
+		if err != nil {
+			if errors.Is(req.Context().Err(), context.Canceled) && !errors.Is(context.Cause(req.Context()), context.DeadlineExceeded) {
+				return nil, &callerCanceled{err}
+			}
+			return nil, err
+		}
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 			return resp, &failedStatus{resp}
 		}
-		return resp, err
+		return resp, nil
 	})
 	var fe *failedStatus
+	var cc *callerCanceled
 	switch {
 	case errors.As(err, &fe):
 		return fe.resp, nil // the status is the caller's to see
+	case errors.As(err, &cc):
+		return nil, cc.err
 	case errors.Is(err, gobreaker.ErrOpenState), errors.Is(err, gobreaker.ErrTooManyRequests):
 		metricsx.HTTPClientRejected.WithLabelValues(g.name, "circuit_open").Inc()
 		return nil, ErrCircuitOpen
@@ -131,21 +149,18 @@ func (g *guard) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
-func isNetworkError(err error) bool {
-	var ne net.Error
-	return errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded)
-}
-
 // newTransport is the pooled transport under every provider: the Go
 // defaults keep 2 idle connections per host, which for a vendor polled
 // many times a second means a new TLS handshake for most calls.
 func newTransport(p Provider) *http.Transport {
+	proxy := http.ProxyFromEnvironment
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	if p.DenyPrivateHosts {
+		proxy = nil
 		dialer.Control = denyPrivateHosts
 	}
 	t := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxy,
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          200,

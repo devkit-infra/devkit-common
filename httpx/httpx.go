@@ -9,11 +9,15 @@
 package httpx
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -57,9 +61,15 @@ type Provider struct {
 	// For a provider whose request URL comes from data (a payment channel's
 	// gateway address entered in the back office): without it, whoever can
 	// edit that address can make this service call, signed, anything it can
-	// reach. Off by default. A proxy from the environment (HTTP_PROXY) is
-	// dialled instead of the host and is not judged (v0.80.0).
+	// reach. Off by default. When enabled, environment proxies (HTTP_PROXY,
+	// HTTPS_PROXY) are disabled for this provider so the dialer always
+	// resolves and judges the target host directly.
 	DenyPrivateHosts bool `yaml:"deny_private_hosts"`
+	// MaxResponseBytes caps how much of a response body is read into memory,
+	// bytes. Default 10 MiB. A negative value disables the cap (for a large
+	// file download); streaming requests (SetDoNotParseResponse or
+	// GetClient) are not buffered by resty and are not capped.
+	MaxResponseBytes int64 `yaml:"max_response_bytes"`
 	// MaxConcurrent calls in flight to this provider; further calls wait
 	// (within their timeout) for a slot. Default 64. 0 means no limit.
 	MaxConcurrent *int `yaml:"max_concurrent"`
@@ -91,12 +101,28 @@ type Provider struct {
 // ctx a deadline; the call stops when the ctx does.
 
 const (
-	defaultTimeout         = 5 * time.Second
-	defaultRetries         = 2
-	defaultMaxConcurrent   = 64
-	defaultBreakerFailures = 5
-	defaultBreakerOpenFor  = 30 * time.Second
+	defaultTimeout          = 5 * time.Second
+	defaultRetries          = 2
+	defaultMaxConcurrent    = 64
+	defaultBreakerFailures  = 5
+	defaultBreakerOpenFor   = 30 * time.Second
+	defaultMaxResponseBytes = 10 << 20
+	maxRedirects            = 10
 )
+
+// ErrResponseTooLarge: the provider's response body exceeded
+// max_response_bytes (default 10 MiB).
+var ErrResponseTooLarge = resty.ErrResponseBodyTooLarge
+
+func (p Provider) maxResponseBytes() int64 {
+	if p.MaxResponseBytes == 0 {
+		return defaultMaxResponseBytes
+	}
+	if p.MaxResponseBytes < 0 {
+		return 0
+	}
+	return p.MaxResponseBytes
+}
 
 func (p Provider) maxConcurrent() int {
 	if p.MaxConcurrent == nil {
@@ -124,6 +150,21 @@ func (p Provider) Validate(name string) error {
 	u, err := url.Parse(p.BaseURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("httpx: providers.%s.base_url %q: must be http(s)://host[/prefix]", name, p.BaseURL)
+	}
+	if p.Timeout < 0 {
+		return fmt.Errorf("httpx: providers.%s.timeout %s: must not be negative", name, time.Duration(p.Timeout))
+	}
+	if p.BreakerOpenFor < 0 {
+		return fmt.Errorf("httpx: providers.%s.breaker_open_for %s: must not be negative", name, time.Duration(p.BreakerOpenFor))
+	}
+	if p.Retries != nil && *p.Retries < 0 {
+		return fmt.Errorf("httpx: providers.%s.retries %d: must not be negative", name, *p.Retries)
+	}
+	if p.MaxConcurrent != nil && *p.MaxConcurrent < 0 {
+		return fmt.Errorf("httpx: providers.%s.max_concurrent %d: must not be negative", name, *p.MaxConcurrent)
+	}
+	if p.BreakerFailures != nil && *p.BreakerFailures < 0 {
+		return fmt.Errorf("httpx: providers.%s.breaker_failures %d: must not be negative", name, *p.BreakerFailures)
 	}
 	for k, v := range p.Headers {
 		if strings.TrimSpace(v) == "" {
@@ -193,8 +234,15 @@ func (c *Client) redactSecrets(s string) string {
 // this client logs or returns passes through here.
 func (c *Client) redact(s string) string { return c.redactSecrets(redactQuery(s)) }
 
-// redactErr is redactErr (redact.go) with the registered secrets masked too.
-func (c *Client) redactErr(err error) error {
+// Redact masks query parameter values and any secrets registered with Secret
+// in err's message, keeping the underlying error reachable through Unwrap for
+// errors.Is and errors.As. GetJSON and PostJSON redact their errors already;
+// callers that use R() or GetClient() directly can pass returned errors
+// through Redact before logging or wrapping them.
+//
+// Redact 把 err 文本里的查询参数值和 Secret 登记的密钥打码，原错误仍可经 Unwrap 被 errors.Is / errors.As 识别。
+// GetJSON 和 PostJSON 已经对返回错误做过脱敏；直接用 R() 或 GetClient() 的调用方可在打日志或向上返回前调一次 Redact。
+func (c *Client) Redact(err error) error {
 	if err == nil {
 		return nil
 	}
@@ -205,6 +253,8 @@ func (c *Client) redactErr(err error) error {
 	}
 	return &redactedError{msg: clean, cause: err}
 }
+
+func (c *Client) redactErr(err error) error { return c.Redact(err) }
 
 // maskTransport hands the span (otelhttp: span name, url.full) a copy of the
 // request whose URL has query values and the registered secrets masked, and
@@ -257,6 +307,7 @@ func New(name string, p Provider) (*Client, error) {
 		return nil, err
 	}
 	base, _ := url.Parse(p.BaseURL)
+	timeout := p.Timeout.Or(defaultTimeout)
 	c := &Client{Name: name, base: base}
 	// resty -> auth (sign each attempt) -> guard (concurrency, breaker) -> mask (secrets out of the URL)
 	//   -> otelhttp (span) -> unmask (real URL back) -> pooled transport
@@ -264,18 +315,28 @@ func New(name string, p Provider) (*Client, error) {
 	traced := otelhttp.NewTransport(unmaskTransport{pool},
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method + " " + name + " " + r.URL.Path }),
 		otelhttp.WithSpanOptions(trace.WithAttributes(attribute.String("peer.service", name))))
-	auth := newAuthTransport(name, p.Auth, newGuard(name, p, maskTransport{c, traced}), pool)
-	rc := resty.New().
-		SetTransport(auth).
+	auth := newAuthTransport(name, base, timeout, p.Auth, newGuard(name, p, maskTransport{c, traced}))
+	hc := &http.Client{
+		Transport:     auth,
+		CheckRedirect: newRedirectPolicy(p),
+		Timeout:       timeout,
+	}
+	rc := resty.NewWithClient(hc).
 		SetBaseURL(p.BaseURL).
 		SetHeaders(p.Headers).
-		SetTimeout(p.Timeout.Or(defaultTimeout)).
 		SetRetryCount(p.retries()).
 		SetRetryWaitTime(200 * time.Millisecond).
 		SetRetryMaxWaitTime(2 * time.Second).
 		SetRetryResetReaders(true).
 		SetLogger(restyLogger{c}).
+		OnBeforeRequest(prepareReaderRetry).
 		AddRetryCondition(retryCondition)
+	if limit := p.maxResponseBytes(); limit > 0 {
+		if limit > int64(math.MaxInt) {
+			limit = int64(math.MaxInt)
+		}
+		rc.SetResponseBodyLimit(int(limit))
+	}
 	c.Client, c.auth = rc, auth
 	rc.OnAfterResponse(c.afterResponse)
 	rc.OnError(c.onError)
@@ -290,25 +351,148 @@ func New(name string, p Provider) (*Client, error) {
 	return c, nil
 }
 
-// retryCondition: a network error, 429 or 5xx, and only for an idempotent
-// method. resty's own default conditions are not used (they would retry a
-// POST on a network error).
-func retryCondition(r *resty.Response, err error) bool {
-	if errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrTooManyInFlight) {
-		return false // the breaker said no; asking again at once is pointless
+type bodySeekState struct {
+	offset int64
+	ok     bool
+}
+
+type bodySeekKey struct{}
+
+// prepareReaderRetry records an io.ReadSeeker body's initial offset before
+// attempt 1 and rewinds it before each retry attempt.
+func prepareReaderRetry(_ *resty.Client, req *resty.Request) error {
+	if req.Body == nil || req.Body == http.NoBody {
+		return nil
 	}
-	if r == nil || r.Request == nil || r.Request.RawRequest == nil {
-		return err != nil
+	rs, ok := req.Body.(io.ReadSeeker)
+	if !ok {
+		return nil
+	}
+	if req.Attempt <= 1 {
+		off, err := rs.Seek(0, io.SeekCurrent)
+		st := bodySeekState{offset: off, ok: err == nil}
+		req.SetContext(context.WithValue(req.Context(), bodySeekKey{}, st))
+		return nil
+	}
+	st, has := req.Context().Value(bodySeekKey{}).(bodySeekState)
+	if !has || !st.ok {
+		return nil
+	}
+	_, err := rs.Seek(st.offset, io.SeekStart)
+	return err
+}
+
+// retryCondition: a network error, 429 or 5xx, and only for an idempotent
+// method whose body can be replayed. resty's own default conditions are not
+// used (they would retry a POST on a network error).
+func retryCondition(r *resty.Response, err error) bool {
+	if errors.Is(err, ErrCircuitOpen) || errors.Is(err, ErrTooManyInFlight) ||
+		errors.Is(err, ErrResponseTooLarge) || errors.Is(err, ErrPrivateHost) ||
+		errors.Is(err, ErrNoSigner) {
+		return false // asking again at once is pointless
+	}
+	if r == nil || r.Request == nil {
+		return false
+	}
+	if errors.Is(r.Request.Context().Err(), context.Canceled) {
+		return false
 	}
 	switch r.Request.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete:
 	default:
 		return false
 	}
-	if err != nil {
-		return true
+	shouldRetry := err != nil || r.StatusCode() == http.StatusTooManyRequests || r.StatusCode() >= 500
+	if !shouldRetry {
+		return false
 	}
-	return r.StatusCode() == http.StatusTooManyRequests || r.StatusCode() >= 500
+	if r.Request.Body != nil && r.Request.Body != http.NoBody {
+		if _, isReader := r.Request.Body.(io.Reader); isReader {
+			rs, ok := r.Request.Body.(io.ReadSeeker)
+			if !ok {
+				return false
+			}
+			off := int64(0)
+			if st, has := r.Request.Context().Value(bodySeekKey{}).(bodySeekState); has {
+				if !st.ok {
+					return false
+				}
+				off = st.offset
+			}
+			if _, seekErr := rs.Seek(off, io.SeekStart); seekErr != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// newRedirectPolicy builds the default CheckRedirect on the underlying
+// *http.Client: non-GET/HEAD requests never follow redirects; GET/HEAD follow
+// up to 10 hops and strip credentials and configured provider headers whenever
+// a redirect crosses hosts or downgrades https to http.
+func newRedirectPolicy(p Provider) func(*http.Request, []*http.Request) error {
+	var extraHeaders []string
+	for k := range p.Headers {
+		extraHeaders = append(extraHeaders, k)
+	}
+	for _, k := range []string{p.Auth.Header, p.Auth.TimestampHeader, "X-Signature", "X-Timestamp"} {
+		if k != "" {
+			extraHeaders = append(extraHeaders, k)
+		}
+	}
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) == 0 || (via[0].Method != http.MethodGet && via[0].Method != http.MethodHead) {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= maxRedirects {
+			return errors.New("stopped after 10 redirects")
+		}
+		untrusted := false
+		prev := via[0].URL
+		for _, hop := range append(via[1:], req) {
+			if canonicalHost(hop.URL) != canonicalHost(via[0].URL) || canonicalHost(hop.URL) != canonicalHost(prev) {
+				untrusted = true
+				break
+			}
+			if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(hop.URL.Scheme, "https") {
+				untrusted = true
+				break
+			}
+			prev = hop.URL
+		}
+		if untrusted {
+			for _, k := range []string{"Authorization", "Www-Authenticate", "Cookie", "Cookie2", "Proxy-Authorization", "Proxy-Authenticate"} {
+				req.Header.Del(k)
+			}
+			for _, k := range extraHeaders {
+				req.Header.Del(k)
+			}
+		}
+		return nil
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && canonicalHost(a) == canonicalHost(b)
+}
+
+func canonicalHost(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (port == "80" && strings.EqualFold(u.Scheme, "http")) || (port == "443" && strings.EqualFold(u.Scheme, "https")) {
+		port = ""
+	}
+	if port != "" {
+		return net.JoinHostPort(host, port)
+	}
+	return host
 }
 
 func (c *Client) afterResponse(_ *resty.Client, r *resty.Response) error {
@@ -374,13 +558,24 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	resp, err := r.Execute(method, path)
 	// What goes back to the caller has query values masked (see redact.go):
 	// the caller will log it, and the key is in the query.
+	//
 	// 返回给调用方的错误里查询参数的值已打码（见 redact.go）：调用方会把它记进日志，而 key 就在查询串里。
 	safePath := c.redact(path)
 	if err != nil {
-		return fmt.Errorf("httpx: %s %s %s: %w", c.Name, method, safePath, c.redactErr(err))
+		if errors.Is(err, ErrResponseTooLarge) && resp != nil && !resp.IsSuccess() {
+			return &StatusError{
+				Provider: c.Name,
+				Method:   method,
+				Path:     safePath,
+				Status:   resp.StatusCode(),
+				Body:     "response body exceeded max_response_bytes",
+				err:      err,
+			}
+		}
+		return fmt.Errorf("httpx: %s %s %s: %w", c.Name, method, safePath, c.Redact(err))
 	}
-	if resp.IsError() {
-		return &StatusError{Provider: c.Name, Method: method, Path: safePath, Status: resp.StatusCode(), Body: c.redact(clip(resp.String(), 512))}
+	if !resp.IsSuccess() {
+		return &StatusError{Provider: c.Name, Method: method, Path: safePath, Status: resp.StatusCode(), Body: c.redact(clipBody(resp.Body(), 512))}
 	}
 	// Decoded here, not by resty's SetResult, which only decodes when the
 	// vendor sets a JSON content type; many do not.
@@ -399,22 +594,27 @@ type StatusError struct {
 	Provider, Method, Path string
 	Status                 int
 	Body                   string
+	err                    error
 }
 
 func (e *StatusError) Error() string {
 	return fmt.Sprintf("httpx: %s %s %s: status %d: %s", e.Provider, e.Method, e.Path, e.Status, e.Body)
 }
 
-func clip(s string, n int) string {
-	if len(s) > n {
-		return s[:n] + "..."
+func (e *StatusError) Unwrap() error { return e.err }
+
+func clipBody(b []byte, n int) string {
+	b = bytes.TrimSpace(b)
+	if len(b) > n {
+		return string(b[:n]) + "..."
 	}
-	return s
+	return string(b)
 }
 
 // restyLogger routes what resty itself says to zlog, under the provider.
 // resty prints the error of every failed attempt, and net/http's errors
 // carry the full URL, so the line is redacted first.
+//
 // resty 会把每次失败尝试的错误打出来，而 net/http 的错误带完整 URL，所以先脱敏再记。
 type restyLogger struct{ c *Client }
 

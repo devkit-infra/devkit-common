@@ -95,5 +95,14 @@ func (c Callback) Validate(name string) error {
 	if c.EventID.Header != "" && c.EventID.JSON != "" {
 		return fmt.Errorf("httpx: providers.%s.callback.event_id: header or json, not both", name)
 	}
+	if c.DedupeTTL < 0 {
+		return fmt.Errorf("httpx: providers.%s.callback.dedupe_ttl %s: must not be negative", name, c.DedupeTTL.Or(0))
+	}
+	if v.MaxSkew < 0 {
+		return fmt.Errorf("httpx: providers.%s.callback.verify.max_skew %s: must not be negative", name, v.MaxSkew.Or(0))
+	}
+	if c.MaxBody < 0 {
+		return fmt.Errorf("httpx: providers.%s.callback.max_body %d: must not be negative", name, c.MaxBody)
+	}
 	return nil
 }
