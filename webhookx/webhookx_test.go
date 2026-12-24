@@ -5,8 +5,10 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,5 +181,78 @@ func TestCallbackValidate(t *testing.T) {
 	}
 	if err := (httpx.Callback{AllowCIDRs: []string{"203.0.113.0/24"}}).Validate("pay"); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestInFlightDeliveryIsNotAcknowledgedEarly(t *testing.T) {
+	zlogtest.Discard(t)
+	rt := runtimeWith(t, httpx.Callback{Verify: httpx.CallbackVerify{Type: "custom"}, EventID: httpx.EventIDSource{JSON: "id"}})
+	h := server.New(server.WithDisablePrintRoute(true))
+	inHandler, release := make(chan struct{}), make(chan struct{})
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+	var completed atomic.Int32
+	Handle(rt, h, "pay", "/cb", func(context.Context, *Event) error {
+		if failFirst.CompareAndSwap(true, false) {
+			close(inHandler)
+			<-release
+			return errors.New("ser-wallet: rpc timeout")
+		}
+		completed.Add(1)
+		return nil
+	}, WithVerifier(func(*Event) error { return nil }))
+
+	body := `{"id":"evt-77","status":"PAID"}`
+	post := func() int {
+		return ut.PerformRequest(h.Engine, "POST", "/cb", &ut.Body{Body: bytesReader(body), Len: len(body)}).Code
+	}
+	first := make(chan int, 1)
+	go func() { first <- post() }()
+	<-inHandler
+
+	// Provider retries while the first delivery is still running: must get 503, never 200.
+	if retryCode := post(); retryCode != 503 {
+		close(release)
+		t.Fatalf("retry while first delivery runs got HTTP %d, want 503", retryCode)
+	}
+	close(release)
+	if firstCode := <-first; firstCode != 500 {
+		t.Fatalf("first failing delivery got HTTP %d, want 500", firstCode)
+	}
+	// Now the next retry runs the handler and succeeds, and a later duplicate gets 200 without re-running.
+	if nextCode := post(); nextCode != 200 || completed.Load() != 1 {
+		t.Fatalf("retry after failure: HTTP %d completed=%d", nextCode, completed.Load())
+	}
+	if dupCode := post(); dupCode != 200 || completed.Load() != 1 {
+		t.Fatalf("duplicate after success: HTTP %d completed=%d", dupCode, completed.Load())
+	}
+}
+
+func TestLargeNumericEventIDsDoNotCollide(t *testing.T) {
+	zlogtest.Discard(t)
+	rt := runtimeWith(t, httpx.Callback{Verify: httpx.CallbackVerify{Type: "custom"}, EventID: httpx.EventIDSource{JSON: "id"}})
+	h := server.New(server.WithDisablePrintRoute(true))
+	var seen []string
+	Handle(rt, h, "pay", "/cb", func(_ context.Context, ev *Event) error {
+		var d struct {
+			ID      json.Number `json:"id"`
+			OrderNo string      `json:"order_no"`
+		}
+		_ = ev.Decode(&d)
+		seen = append(seen, ev.ID+":"+d.OrderNo)
+		return nil
+	}, WithVerifier(func(*Event) error { return nil }))
+
+	for _, body := range []string{
+		`{"id":1876543210987654321,"order_no":"A"}`,
+		`{"id":1876543210987654322,"order_no":"B"}`,
+		`{"id":1876543210987654399,"order_no":"C"}`,
+	} {
+		if w := ut.PerformRequest(h.Engine, "POST", "/cb", &ut.Body{Body: bytesReader(body), Len: len(body)}); w.Code != 200 {
+			t.Fatalf("%s -> HTTP %d", body, w.Code)
+		}
+	}
+	if len(seen) != 3 || seen[0] != "1876543210987654321:A" || seen[1] != "1876543210987654322:B" || seen[2] != "1876543210987654399:C" {
+		t.Fatalf("64-bit numeric event IDs collided or truncated: %v", seen)
 	}
 }

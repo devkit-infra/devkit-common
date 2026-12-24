@@ -9,6 +9,7 @@
 package webhookx
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -26,9 +27,11 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/sezznaw/devkit-common/httpx"
+	"github.com/sezznaw/devkit-common/internal/lease"
 	"github.com/sezznaw/devkit-common/kafkax"
 	"github.com/sezznaw/devkit-common/kitexx"
 	"github.com/sezznaw/devkit-common/metricsx"
@@ -120,13 +123,17 @@ type route struct {
 
 // results are the values of the result label of callbacks_received_total,
 // one per way serve can end.
-var results = []string{"ok", "duplicate", "bad_source", "bad_signature", "verify_unavailable", "too_large", "archive_failed", "dedupe_unavailable", "handler_error"}
+var results = []string{"ok", "duplicate", "in_flight", "bad_source", "bad_signature", "verify_unavailable", "too_large", "archive_failed", "dedupe_unavailable", "handler_error"}
 
 const (
 	defaultDedupeTTL = 7 * 24 * time.Hour
 	defaultMaxBody   = 1 << 20
 	defaultMaxSkew   = 5 * time.Minute
+	inFlightPrefix   = "processing:"
 )
+
+// inFlightTTL is how long an in-flight callback claim lives without renewal.
+var inFlightTTL = 60 * time.Second
 
 // Handle registers path on h as the callback endpoint of provider: POST
 // (and PUT) requests go through the checks and then to handler. The
@@ -235,39 +242,81 @@ func (r *route) serve(ctx context.Context, c *app.RequestContext) {
 	// 5. raw copy, before anything can go wrong in our code
 	if topic := r.archiveTopic(); topic != "" && r.kafka != nil {
 		if err := r.kafka.Publish(ctx, topic, firstNonEmpty(ev.ID, r.provider), "callback.received", map[string]any{
-			"path": ev.Path, "headers": ev.Headers, "body": json.RawMessage(rawOrString(body)), "client": c.ClientIP(),
+			"path": ev.Path, "headers": redactArchiveHeaders(ev.Headers), "body": json.RawMessage(rawOrString(body)), "client": c.ClientIP(),
 		}); err != nil {
 			log.Error("callback not archived; answering 500 so the provider retries", zlog.Err(err))
 			result("archive_failed", http.StatusInternalServerError)
 			return
 		}
 	}
-	// 6. seen before?
-	var key string
+	// 6. seen before? Two-phase claim: "processing:<token>" renewed while the
+	// handler runs, turned into the timestamp only after success. A concurrent
+	// retry while the first delivery is still running gets 503 so the provider
+	// tries again later instead of receiving 200 for work that has not finished.
+	var claim *lease.Lease
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
 	if ev.ID != "" && r.redis != nil {
-		key = "cb:" + r.provider + ":" + ev.ID
-		ok, err := r.redis.SetNX(ctx, key, time.Now().UTC().Format(time.RFC3339), r.cfg.DedupeTTL.Or(defaultDedupeTTL)).Result()
+		key := "cb:" + r.provider + ":" + ev.ID
+		val, err := r.redis.Get(ctx, key).Result()
+		switch {
+		case err != nil && !errors.Is(err, redis.Nil):
+			log.Error("callback dedupe store unavailable; answering 500 so the provider retries", zlog.Err(err))
+			result("dedupe_unavailable", http.StatusInternalServerError)
+			return
+		case err == nil && !strings.HasPrefix(val, inFlightPrefix):
+			log.Info("callback already handled; acknowledged again")
+			r.reply(c)
+			metricsx.CallbacksReceived.WithLabelValues(r.provider, r.path, "duplicate").Inc()
+			return
+		case err == nil:
+			log.Warn("callback is already being handled; answering 503 so the provider retries")
+			result("in_flight", http.StatusServiceUnavailable)
+			return
+		}
+		claim, err = lease.Take(ctx, r.redis, key, inFlightPrefix+uuid.NewString(), inFlightTTL, func(why error) {
+			cancelRun(why)
+		})
 		if err != nil {
 			log.Error("callback dedupe store unavailable; answering 500 so the provider retries", zlog.Err(err))
 			result("dedupe_unavailable", http.StatusInternalServerError)
 			return
 		}
-		if !ok {
-			log.Info("callback already handled; acknowledged again")
-			r.reply(c)
-			metricsx.CallbacksReceived.WithLabelValues(r.provider, r.path, "duplicate").Inc()
+		if claim == nil {
+			val, gerr := r.redis.Get(ctx, key).Result()
+			if gerr == nil && !strings.HasPrefix(val, inFlightPrefix) {
+				log.Info("callback already handled; acknowledged again")
+				r.reply(c)
+				metricsx.CallbacksReceived.WithLabelValues(r.provider, r.path, "duplicate").Inc()
+				return
+			}
+			log.Warn("callback is already being handled; answering 503 so the provider retries")
+			result("in_flight", http.StatusServiceUnavailable)
 			return
 		}
 	}
+	finished := false
+	if claim != nil {
+		defer func() {
+			if !finished {
+				if rerr := claim.Release(ctx); rerr != nil {
+					log.Warn("callback dedupe claim release failed; it expires on its own", zlog.Err(rerr))
+				}
+			}
+		}()
+	}
 	// 7. the handler
 	start := time.Now()
-	if err := r.run(ctx, ev); err != nil {
-		if key != "" {
-			r.redis.Del(context.WithoutCancel(ctx), key)
-		}
+	if err := r.run(runCtx, ev); err != nil {
 		log.Error("callback handler failed; answering 500 so the provider retries", zlog.Err(err), zlog.Dur("latency", time.Since(start)))
 		result("handler_error", http.StatusInternalServerError)
 		return
+	}
+	if claim != nil {
+		finished = true
+		if ferr := claim.Finish(ctx, time.Now().UTC().Format(time.RFC3339), r.cfg.DedupeTTL.Or(defaultDedupeTTL)); ferr != nil {
+			log.Warn("callback handled mark not stored; a retry may run the handler again", zlog.Err(ferr))
+		}
 	}
 	log.Info("callback handled", zlog.Dur("latency", time.Since(start)))
 	metricsx.CallbacksReceived.WithLabelValues(r.provider, r.path, "ok").Inc()
@@ -359,8 +408,10 @@ func (r *route) eventID(ev *Event) string {
 	case r.cfg.EventID.Header != "":
 		return strings.TrimSpace(ev.Headers.Get(r.cfg.EventID.Header))
 	case r.cfg.EventID.JSON != "":
+		dec := json.NewDecoder(bytes.NewReader(ev.Body))
+		dec.UseNumber()
 		var doc any
-		if json.Unmarshal(ev.Body, &doc) != nil {
+		if dec.Decode(&doc) != nil {
 			return ""
 		}
 		cur := doc
@@ -374,11 +425,55 @@ func (r *route) eventID(ev *Event) string {
 		switch v := cur.(type) {
 		case string:
 			return v
-		case float64:
-			return strconv.FormatInt(int64(v), 10)
+		case json.Number:
+			s := v.String()
+			if isIntegerNumber(s) {
+				return s
+			}
+			zlog.Warn("callback event_id is a non-integer JSON number; ignoring", zlog.Str("provider", r.provider), zlog.Str("field", r.cfg.EventID.JSON))
 		}
 	}
 	return ""
+}
+
+func isIntegerNumber(s string) bool {
+	s = strings.TrimPrefix(s, "-")
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func redactArchiveHeaders(in http.Header) http.Header {
+	out := make(http.Header, len(in))
+	for k, vals := range in {
+		switch strings.ToLower(k) {
+		case "authorization", "proxy-authorization":
+			masked := make([]string, len(vals))
+			for i, v := range vals {
+				if scheme, _, ok := strings.Cut(strings.TrimSpace(v), " "); ok && scheme != "" {
+					masked[i] = scheme + " ***"
+				} else {
+					masked[i] = "***"
+				}
+			}
+			out[k] = masked
+		case "cookie", "set-cookie":
+			masked := make([]string, len(vals))
+			for i := range vals {
+				masked[i] = "***"
+			}
+			out[k] = masked
+		default:
+			out[k] = append([]string(nil), vals...)
+		}
+	}
+	return out
 }
 
 func parseBasic(h string) (user, pass string, ok bool) {

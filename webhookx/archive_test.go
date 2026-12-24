@@ -2,10 +2,12 @@ package webhookx
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,5 +152,56 @@ func TestVerifierUnavailable(t *testing.T) {
 	}
 	if len(keys) != 1 || keys[0] != "evt-u0" {
 		t.Fatalf("archived %v, want only the verified retry evt-u0: a request that was not verified must not be archived", keys)
+	}
+}
+
+func TestArchiveRedactsAuthAndCookieHeaders(t *testing.T) {
+	zlogtest.Discard(t)
+	cl, err := kfake.NewCluster(kfake.SeedTopics(-1, "callbacks.pay"), kfake.NumBrokers(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	kc, err := kafkax.Open(ctx, kafkax.Target{Brokers: cl.ListenAddrs()}, kafkax.Config{Enabled: true}, "ser-pay", "tenant_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kc.Close()
+	rt := runtimeWith(t, httpx.Callback{Verify: httpx.CallbackVerify{Type: "basic", Username: "payco", Password: "the-callback-password"}, EventID: httpx.EventIDSource{JSON: "id"}})
+	rt.Kafka = kc
+	h := server.New(server.WithDisablePrintRoute(true))
+	var handlerSawAuth string
+	Handle(rt, h, "pay", "/cb", func(_ context.Context, ev *Event) error {
+		handlerSawAuth = ev.Headers.Get("Authorization")
+		return nil
+	})
+	body := `{"id":"evt-9"}`
+	cred := base64.StdEncoding.EncodeToString([]byte("payco:the-callback-password"))
+	w := ut.PerformRequest(h.Engine, "POST", "/cb", &ut.Body{Body: bytesReader(body), Len: len(body)},
+		ut.Header{Key: "Authorization", Value: "Basic " + cred},
+		ut.Header{Key: "Cookie", Value: "sid=secret-cookie"})
+	if w.Code != 200 {
+		t.Fatalf("status %d", w.Code)
+	}
+	if handlerSawAuth != "Basic "+cred {
+		t.Fatalf("in-memory Event.Headers altered: %q", handlerSawAuth)
+	}
+	reader, err := kgo.NewClient(kgo.SeedBrokers(cl.ListenAddrs()...), kgo.ConsumeTopics("callbacks.pay"), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	recs := reader.PollFetches(ctx).Records()
+	if len(recs) != 1 {
+		t.Fatalf("archived records: %d", len(recs))
+	}
+	raw := string(recs[0].Value)
+	if strings.Contains(raw, cred) || strings.Contains(raw, "secret-cookie") {
+		t.Fatalf("secret reached archive: %s", raw)
+	}
+	if !strings.Contains(raw, "Basic ***") {
+		t.Fatalf("archive should preserve Authorization scheme: %s", raw)
 	}
 }
