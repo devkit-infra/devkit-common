@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
+	"sort"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -291,4 +294,126 @@ func TestRunOnceDispatchesLong(t *testing.T) {
 		t.Fatalf("second round claimed %d", n)
 	}
 	waitFor(t, func() bool { return s.Running() == 0 && runs.Load() == 3 })
+}
+
+// A batch of due short tasks whose combined duration exceeds stale() must not
+// sit claimed without heartbeats and be executed a second time by another replica.
+func TestBatchAcrossTwoReplicasRunsEachTaskOnce(t *testing.T) {
+	db := testDB(t, "delayx_two_replicas")
+	a := New(db, fast(1), "wallet")
+	b := New(db, fast(1), "wallet")
+	var mu sync.Mutex
+	runs := map[string][]string{}
+	handler := func(replica string) Handler {
+		return func(ctx context.Context, task *Task) error {
+			mu.Lock()
+			runs[task.Key] = append(runs[task.Key], replica)
+			mu.Unlock()
+			time.Sleep(250 * time.Millisecond)
+			return nil
+		}
+	}
+	a.Handle("payout.retry", handler("A"))
+	b.Handle("payout.retry", handler("B"))
+	ctx := context.Background()
+	for i := 0; i < 4; i++ {
+		if _, err := a.Schedule(ctx, db, "payout.retry", fmt.Sprintf("order-%d", i), time.Now().Add(-time.Second), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = a.RunOnce(ctx) }()
+	time.Sleep(60 * time.Millisecond)
+	b.Start(ctx)
+	<-done
+	waitFor(t, func() bool { return a.Running() == 0 && b.Running() == 0 })
+	b.Stop()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(runs) != 4 {
+		t.Fatalf("ran %d tasks, want 4: %v", len(runs), runs)
+	}
+	keys := make([]string, 0, len(runs))
+	for k := range runs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if len(runs[k]) != 1 {
+			t.Fatalf("%s ran %d times: %v", k, len(runs[k]), runs[k])
+		}
+	}
+}
+
+// Abort inside a caller transaction that rolls back must not cancel the local
+// run; when the transaction commits, the local run sees ErrAborted. And a row
+// reclaimed by another replica gives the old holder ErrClaimLost, not ErrAborted.
+func TestAbortTxRollbackAndReclaimedClaimCause(t *testing.T) {
+	db := testDB(t, "delayx_abort_tx")
+	s := New(db, fast(2), "report")
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var cause atomic.Value
+	s.Handle("export.run", func(ctx context.Context, task *Task) error {
+		started <- struct{}{}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			cause.Store(context.Cause(ctx))
+			return ctx.Err()
+		}
+	}, Long(), Timeout(10*time.Second))
+	ctx := context.Background()
+	id, _ := s.Schedule(ctx, s.DB(), "export.run", "E1", time.Now(), nil)
+	s.Start(ctx)
+	defer s.Stop()
+	<-started
+
+	// Rolled-back transaction: the running task must stay alive.
+	_ = db.Transaction(func(tx *gorm.DB) error {
+		if _, err := s.Abort(ctx, tx, "export.run", "E1"); err != nil {
+			t.Fatal(err)
+		}
+		return errors.New("rollback")
+	})
+	time.Sleep(150 * time.Millisecond)
+	if s.Running() != 1 || cause.Load() != nil {
+		t.Fatalf("rolled-back Abort cancelled local run: running=%d cause=%v", s.Running(), cause.Load())
+	}
+	close(release)
+	waitFor(t, func() bool { return row(t, db, id).Status == StatusDone })
+
+	// Reclaimed row (locked_at moved to another holder) cancels with ErrClaimLost, not ErrAborted.
+	release2 := make(chan struct{})
+	defer close(release2)
+	var cause2 atomic.Value
+	s.Handle("reclaim.run", func(ctx context.Context, task *Task) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		cause2.Store(context.Cause(ctx))
+		return ctx.Err()
+	}, Long(), Timeout(10*time.Second))
+	id2, _ := s.Schedule(ctx, s.DB(), "reclaim.run", "E2", time.Now(), nil)
+	s.poke()
+	<-started
+	db.Model(&Task{}).Where("id = ?", id2).Update("locked_at", time.Now().UTC().Add(time.Minute))
+	waitFor(t, func() bool { return s.Running() == 0 })
+	if got, _ := cause2.Load().(error); !errors.Is(got, ErrClaimLost) {
+		t.Fatalf("reclaimed run cause = %v, want ErrClaimLost", got)
+	}
+
+	// A task abandoned max_attempts times becomes failed instead of looping forever.
+	stale := time.Now().UTC().Add(-time.Hour)
+	poison := Task{Kind: "reclaim.run", Key: "POISON", RunAt: stale, Payload: []byte(`{}`), Status: StatusRunning, Attempts: 2, LockedAt: &stale}
+	if err := db.Create(&poison).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r := row(t, db, poison.ID); r.Status != StatusFailed || r.Attempts != 3 {
+		t.Fatalf("abandoned poison task: %+v, want failed at 3 attempts", r)
+	}
 }
