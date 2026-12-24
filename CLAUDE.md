@@ -466,13 +466,25 @@ same way.
   decode). 53 so the id is exact as a JSON / JavaScript number: no string form
   at the gateway (the user asked for this over 64 + string after weighing the
   trade-offs; capacity is 32 replicas x 128/ms per service by default). `Next`
-  under a mutex, waits out a backwards clock and a full sequence. Instance
-  lease in Redis (`idx:<svc>:<n>`, SET NX scan from 0, TTL 90s, renew 30s with
-  a token-matching script; a lost lease is re-taken or a new number leased).
-  No Redis: INSTANCE_ID; else only `Options{Local}` (Log.Env local/empty)
-  allows the fnv(hostname) fallback, a deployment gets a generator whose Next
-  panics with ErrNoInstance. Runtime.ID is made in NewRuntime after Redis;
-  testx makes one too.
+  waits out a full sequence and a clock at most 5 s back; anything else it
+  cannot be sure of is a panic (`NextContext`: an error), because a duplicate
+  id is worse. Instance lease in Redis (`idx:<svc>:<n>`, TTL 90s, renewed
+  every 5s, not certain any more 80s after the last renewal was sent). Since
+  v0.84.0 the lease has a protocol, for the case that Redis loses its data:
+  the holders learn of it at their next renewal, and until then a new replica
+  saw their numbers as free (two replicas, one number, the same ids). Now
+  Close leaves a note `idx:<svc>:<n>:released` with the last millisecond used;
+  a number with the note is taken at once and goes on after that millisecond;
+  a free number *without* it is claimed (`new/<value>`), and the claimer waits
+  `settle` (10 s) before the first id; a holder that finds its key gone or
+  claimed sets it again, and the claimer tries another number. So only the
+  first start of a service in an environment, and a start after data loss,
+  waits. Lowering `renewEvery` or raising `settle` together is fine, letting
+  `settle` fall below two renewals is not. No Redis: INSTANCE_ID; else only
+  `Options{Local}` (config.IsLocal, not in takeover mode) allows the
+  fnv(hostname) fallback, a deployment gets a generator whose Next panics with
+  ErrNoInstance. Runtime.ID is made in NewRuntime after Redis; testx makes one
+  too (Local, so that no test waits).
 - `testx`: builds `kitexx.Runtime` by hand (exported fields) on miniredis,
   kfake, an httptest Centrifugo API (`/api/<method>`, records publish), and
   for `WithMySQL(dir)` a `test_<svc>_<n>` database on MYSQL_TEST_DSN_ROOT

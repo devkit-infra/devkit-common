@@ -188,7 +188,7 @@ func New(t testing.TB, service string, opts ...Option) *Runtime {
 	t.Cleanup(func() { _ = rdb.Close() })
 	rt.Redis = rdb
 	rt.Config.Redis.Enabled = true
-	gen, err := idx.New(ctx, rdb, service, idx.Config{}, idx.Options{})
+	gen, err := idx.New(ctx, rdb, service, idx.Config{}, idx.Options{Local: true})
 	if err != nil {
 		t.Fatalf("testx: id generator: %v", err)
 	}

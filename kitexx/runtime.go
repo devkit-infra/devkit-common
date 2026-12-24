@@ -297,9 +297,10 @@ func centrifugoTarget(cfg Config) (centrifugox.Target, error) {
 // openID makes the id generator: an instance number leased in Redis when
 // the service has it, else INSTANCE_ID or a hostname hash (with a warning).
 func (rt *Runtime) openID() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), idx.StartTimeout)
 	defer cancel()
-	g, err := idx.New(ctx, rt.Redis, rt.Config.Service.Name, rt.Config.ID, idx.Options{Local: rt.Config.Log.Env == "local" || rt.Config.Log.Env == ""})
+	// A laptop in takeover mode is one more replica on the environment's Redis.
+	g, err := idx.New(ctx, rt.Redis, rt.Config.Service.Name, rt.Config.ID, idx.Options{Local: config.IsLocal() && !inTakeover(rt.Config)})
 	if err != nil {
 		return err
 	}
