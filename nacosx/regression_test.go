@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -219,16 +220,27 @@ func fakeHTTPNacosServer(t *testing.T, grpcMode string, metrics http.HandlerFunc
 		if grpcMode == "refuse" {
 			g.Close()
 		} else {
+			var mu sync.Mutex
+			var conns []net.Conn
 			go func() {
 				for {
 					conn, err := g.Accept()
 					if err != nil {
 						return
 					}
-					t.Cleanup(func() { conn.Close() })
+					mu.Lock()
+					conns = append(conns, conn)
+					mu.Unlock()
 				}
 			}()
-			t.Cleanup(func() { g.Close() })
+			t.Cleanup(func() {
+				g.Close()
+				mu.Lock()
+				for _, conn := range conns {
+					_ = conn.Close()
+				}
+				mu.Unlock()
+			})
 		}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/nacos/v1/auth/users/login", func(w http.ResponseWriter, r *http.Request) {
@@ -249,6 +261,9 @@ func fakeHTTPNacosServer(t *testing.T, grpcMode string, metrics http.HandlerFunc
 
 func TestSDKTokenRedactionGRPCOutageAndCloseSafety(t *testing.T) {
 	resetOutage(t)
+	t.Cleanup(func() {
+		sdklogger.SetLogger(&sdkLogger{l: zlog.New(zlog.Options{Output: io.Discard}), min: zapcore.ErrorLevel})
+	})
 	logs := zlogtest.Capture(t)
 	sdklogger.SetLogger(&sdkLogger{l: zlog.With(zlog.Str("logger", "nacos-sdk")), min: zapcore.WarnLevel})
 
@@ -292,6 +307,9 @@ func TestSDKTokenRedactionGRPCOutageAndCloseSafety(t *testing.T) {
 	}()
 	time.Sleep(600 * time.Millisecond)
 	_ = c2.Close()
+	// Let the SDK's asynchronous gRPC reconnect/keepalive goroutines observe
+	// CloseClient() before later tests replace the process-wide sdklogger.
+	time.Sleep(100 * time.Millisecond)
 
 	for _, r := range logs2.Records() {
 		if strings.HasPrefix(r.Msg, "nacos connection restored") {

@@ -49,6 +49,8 @@ var routine = []string{
 	// A service without instances: "instances changed: none can take
 	// requests" is our record of it.
 	"instance list is empty, updateCacheWhenEmpty is set to false",
+	// Closing a client wakes its gRPC reconnect loop, which bows out at warn.
+	"client is shutdown, stop reconnect to server",
 }
 
 // sdkFrames is what lies between the line in the SDK that logs and zap: the
