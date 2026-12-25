@@ -97,6 +97,11 @@ func (c CallersConfig) Validate() error {
 				return fmt.Errorf("callers.rules[%d]: empty method name", i)
 			}
 		}
+		for _, s := range r.Allow {
+			if strings.TrimSpace(s) == "" {
+				return fmt.Errorf("callers.rules[%d]: empty caller name in allow", i)
+			}
+		}
 	}
 	return nil
 }
@@ -120,13 +125,19 @@ func Callers(self string, cfg CallersConfig) endpoint.Middleware {
 	allowed := map[string]map[string]bool{} // method ("*": every method) -> caller ("*": anyone) -> allowed
 	for _, r := range cfg.Rules {
 		for _, m := range r.Methods {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				continue
+			}
 			set := allowed[m]
 			if set == nil {
 				set = map[string]bool{}
 				allowed[m] = set
 			}
 			for _, s := range r.Allow {
-				set[s] = true
+				if s = strings.TrimSpace(s); s != "" {
+					set[s] = true
+				}
 			}
 		}
 	}
@@ -154,7 +165,7 @@ func Callers(self string, cfg CallersConfig) endpoint.Middleware {
 			set, listed := allowed[method]
 			all, wild := allowed["*"]
 			if listed || wild {
-				if set[from] || set["*"] || (from != "" && (all[from] || all["*"])) {
+				if set["*"] || all["*"] || (from != "" && (set[from] || all[from])) {
 					return next(ctx, req, resp)
 				}
 				return refuseCaller(ctx, method, from, "caller")

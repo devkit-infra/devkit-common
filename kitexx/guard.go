@@ -26,6 +26,10 @@ type GuardConfig struct {
 	// so the RPC calls it makes give up, and a request that produced nothing
 	// by then is answered 504 with code 1010. Default 10s.
 	Timeout config.Duration `yaml:"timeout"`
+	// ReadTimeout bounds how long one HTTP read waits for request headers or
+	// body bytes before Hertz closes the connection (before Guard runs).
+	// Unset: Hertz's default (3m).
+	ReadTimeout config.Duration `yaml:"read_timeout"`
 	// Rate is the request-rate limit.
 	Rate struct {
 		// PerIP caps the requests one client IP may make to this service in
@@ -96,10 +100,14 @@ func (r Rate) String() string {
 	return fmt.Sprintf("%d/%s", r.N, u)
 }
 
-// ParseRate reads "20/s", "600/m", "5000/h" or "off".
+// ParseRate reads "20/s", "600/m", "5000/h" or "off". An empty string leaves
+// the rate unset so GuardConfig.PerIP applies its default.
 func ParseRate(s string) (Rate, error) {
 	s = strings.TrimSpace(strings.ToLower(s))
-	if s == "" || s == "off" || s == "0" {
+	if s == "" {
+		return Rate{}, nil
+	}
+	if s == "off" || s == "0" {
 		return Rate{set: true}, nil
 	}
 	n, unit, ok := strings.Cut(s, "/")

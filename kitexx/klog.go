@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
+	"github.com/sezznaw/devkit-common/mysqlx"
 	"github.com/sezznaw/devkit-common/zlog"
 )
 
@@ -61,7 +62,7 @@ func (s *zlogLogger) log(lv klog.Level, msg string) {
 	if ce == nil {
 		return
 	}
-	msg = strings.TrimPrefix(strings.TrimSpace(msg), "KITEX: ")
+	msg = mysqlx.MaskValues(strings.TrimPrefix(strings.TrimSpace(msg), "KITEX: "))
 	// A panic report is "message\nstack...": keep the first line as the message
 	// and carry the rest as one field, so it stays a single record.
 	if head, stack, ok := strings.Cut(msg, "\n"); ok {

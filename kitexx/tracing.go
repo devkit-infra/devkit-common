@@ -45,6 +45,7 @@ func ServerTracing() endpoint.Middleware {
 
 			err := next(ctx, req, resp)
 			if err != nil {
+				err = sanitizeWireError(err)
 				span.RecordError(err)
 				span.SetStatus(codes.Error, err.Error())
 			}
@@ -70,8 +71,9 @@ func ClientTracing() endpoint.Middleware {
 
 			err := next(ctx, req, resp)
 			if err != nil {
-				span.RecordError(err)
-				span.SetStatus(codes.Error, err.Error())
+				masked := sanitizeWireError(err)
+				span.RecordError(masked)
+				span.SetStatus(codes.Error, masked.Error())
 			}
 			return err
 		}

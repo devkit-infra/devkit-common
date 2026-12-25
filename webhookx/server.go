@@ -118,7 +118,7 @@ func Server(rt *kitexx.Runtime) *server.Hertz {
 		zlog.Info("callback listener starting", zlog.Str("addr", addr), zlog.Str("path", "/callbacks/..."))
 		return nil
 	})
-	kitexx.OnShutdown("callback listener", func() error {
+	kitexx.OnShutdownStage(kitexx.StageIngress, "callback listener", func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), kitexx.DrainTimeout(rt.Config)+time.Second)
 		defer cancel()
 		return h.Shutdown(ctx)

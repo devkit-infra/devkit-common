@@ -101,6 +101,10 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 	if err := Bootstrap(&cfg); err != nil {
 		return nil, err
 	}
+	rollback := func() {
+		RunShutdownHooks()
+		nacosCloseShared()
+	}
 	rt := &Runtime{Config: cfg}
 	if edges, err := cfg.Client.EdgeSet(); err == nil && edges.Enabled() {
 		// The release's own verify Job reaches the gateway inside the
@@ -110,34 +114,49 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 	}
 	rt.serveMetrics()
 	if err := rt.openMySQL(); err != nil {
+		rollback()
+		return nil, err
+	}
+	if err := rt.openRedis(); err != nil {
+		rollback()
 		return nil, err
 	}
 	if err := rt.EnsureFrameworkTables(); err != nil {
+		rollback()
 		return nil, err
 	}
 	rt.openDelay()
-	if err := rt.openRedis(); err != nil {
-		return nil, err
-	}
 	if err := rt.openID(); err != nil {
+		rollback()
 		return nil, err
 	}
 	if err := rt.openKafka(); err != nil {
+		rollback()
 		return nil, err
 	}
 	if err := rt.openCentrifugo(); err != nil {
+		rollback()
 		return nil, err
 	}
 	if err := rt.openReport(); err != nil {
+		rollback()
 		return nil, err
 	}
 	if err := rt.openS3(); err != nil {
+		rollback()
 		return nil, err
 	}
 	if err := rt.openProviders(); err != nil {
+		rollback()
 		return nil, err
 	}
 	return rt, nil
+}
+
+// InTakeover reports whether this runtime is serving as a developer's local
+// takeover instance for its service.
+func (rt *Runtime) InTakeover() bool {
+	return rt != nil && inTakeover(rt.Config)
 }
 
 func (rt *Runtime) openS3() error {
@@ -305,7 +324,7 @@ func (rt *Runtime) openID() error {
 		return err
 	}
 	rt.ID = g
-	OnShutdown("id lease release", g.Close)
+	OnShutdownStage(StageInfra, "id lease release", g.Close)
 	return nil
 }
 
@@ -352,7 +371,7 @@ func (rt *Runtime) openReport() error {
 		return err
 	}
 	rt.Report = cli
-	OnShutdown("report close", cli.Close)
+	OnShutdownStage(StageInfra, "report close", cli.Close)
 	zlog.Info("report database connected", zlog.Str("addr", target.Addr), zlog.Str("db", target.DB), zlog.Str("tenant", tenant), zlog.Str("source", cfg.Report.SourceName()))
 	return nil
 }
@@ -379,7 +398,7 @@ func (rt *Runtime) openDelay() {
 		s.Start(context.Background())
 		return nil
 	})
-	OnShutdown("delayed tasks stop", func() error { s.Stop(); return nil })
+	OnShutdownStage(StageWorkers, "delayed tasks stop", func() error { s.Stop(); return nil })
 }
 
 func (rt *Runtime) openKafka() error {
@@ -417,9 +436,10 @@ func (rt *Runtime) openKafka() error {
 			cli.StartOutbox(context.Background(), db, cfg.Kafka.Outbox)
 			return nil
 		})
-		OnShutdown("outbox relay stop", func() error { cli.StopOutbox(); return nil })
+		OnShutdownStage(StageWorkers, "outbox relay stop", func() error { cli.StopOutbox(); return nil })
 	}
-	OnShutdown("kafka close", cli.Close)
+	OnShutdownStage(StageWorkers, "kafka consumers stop", func() error { cli.StopConsumers(); return nil })
+	OnShutdownStage(StageInfra, "kafka close", cli.Close)
 	return nil
 }
 
@@ -481,7 +501,7 @@ func (rt *Runtime) openRedis() error {
 	rt.Redis = cli
 	zlog.Info("redis connected", zlog.Str("addr", target.Addr), zlog.Int("db", target.DB),
 		zlog.Str("source", cfg.Redis.SourceName()), zlog.Str("role", cfg.Redis.RoleName()))
-	OnShutdown("redis close", cli.Close)
+	OnShutdownStage(StageInfra, "redis close", cli.Close)
 	return nil
 }
 
@@ -550,7 +570,7 @@ func (rt *Runtime) openMySQL() error {
 		fields = append(fields, zlog.Str("fallback_reason", res.reason))
 	}
 	zlog.Info("mysql connected", fields...)
-	OnShutdown("mysql close", func() error { return mysqlx.Close(db) })
+	OnShutdownStage(StageInfra, "mysql close", func() error { return mysqlx.Close(db) })
 	return nil
 }
 
@@ -733,7 +753,7 @@ func (rt *Runtime) serveMetrics() {
 		zlog.Warn("metrics not served", zlog.Err(err))
 		return
 	}
-	OnShutdown("metrics", func() error {
+	OnShutdownStage(StageInfra, "metrics", func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		return shutdown(ctx)

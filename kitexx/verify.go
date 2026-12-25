@@ -42,9 +42,11 @@ func (rt *Runtime) RunVerify(checks []verifyx.Check) int {
 	defer zlog.Sync()
 	all := append(rt.frameworkChecks(), checks...)
 	zlog.Info("verify starting", zlog.Str("service", rt.Config.Service.Name), zlog.Int("checks", int64(len(all))))
+	ctx, stop := SignalContext(context.Background())
+	defer stop()
 	// A failing check is retried for two minutes: the Job starts the moment
 	// the rollout is healthy and the world can be a few seconds behind.
-	err := verifyx.Run(context.Background(), all, verifyx.Options{Timeout: 30 * time.Second, RetryFor: 2 * time.Minute, RetryEvery: 10 * time.Second})
+	err := verifyx.Run(ctx, all, verifyx.Options{Timeout: 30 * time.Second, RetryFor: 2 * time.Minute, RetryEvery: 10 * time.Second})
 	RunShutdownHooks()
 	nacosCloseShared()
 	if err != nil {
@@ -164,7 +166,11 @@ func (rt *Runtime) frameworkChecks() []verifyx.Check {
 					}
 					return errors.New("no healthy instance registered in Nacos")
 				}
-				time.Sleep(2 * time.Second)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(2 * time.Second):
+				}
 			}
 		}})
 	}

@@ -33,29 +33,57 @@ import (
 func takeover() *config.TakeoverMarker { return config.Takeover() }
 
 // applyTakeover adjusts a configuration for takeover mode, once, in
-// Bootstrap: the instance is reached through the tool's tunnel and must not
-// announce itself; it runs no background worker (the dev instance keeps
-// consuming, relaying and scheduling) and serves no metrics port (two local
-// services would collide).
-func applyTakeover(cfg *Config) {
-	m := takeover()
+// Bootstrap: the instance is reached through the tool's tunnel (loopback only)
+// and must not announce itself; it runs no background worker (the dev instance
+// keeps consuming, relaying and scheduling) and serves no metrics port (two
+// local services would collide). A marker that config.Takeover accepted for a
+// different service name is a start-up error so the process never runs with the
+// shared environment's configuration and registration still on.
+func applyTakeover(cfg *Config) error {
+	return applyTakeoverMarker(cfg, takeover())
+}
+
+func applyTakeoverMarker(cfg *Config, m *config.TakeoverMarker) error {
 	if m == nil {
 		if why := config.TakeoverIgnored(); why != "" {
 			zlog.Warn("takeover marker found but ignored: "+why+"; this instance runs against its local middleware and devkit takeover will not register it", zlog.Str("marker", config.TakeoverFile))
 		}
-		return
+		return nil
 	}
 	if m.Service != cfg.Service.Name {
-		zlog.Warn("takeover marker is for another service; ignored", zlog.Str("marker", m.Service), zlog.Str("service", cfg.Service.Name), zlog.Str("path", m.Path))
-		return
+		return fmt.Errorf("kitexx: takeover marker %s is for service %q, but configuration has service.name %q", m.Path, m.Service, cfg.Service.Name)
 	}
 	off := false
 	cfg.Nacos.Register = &off
 	cfg.Metrics.Enabled = false
+	cfg.Service.Addr = loopbackListenAddr(cfg.Service.Addr, defaultPort)
+	if cfg.Callbacks.Enabled || strings.TrimSpace(cfg.Callbacks.Addr) != "" {
+		cfg.Callbacks.Addr = loopbackListenAddr(cfg.Callbacks.Addr, strconv.Itoa(DefaultCallbacksPort))
+	}
 	zlog.Info("TAKEOVER MODE: this instance serves the "+m.Env+" environment for requests tagged "+m.Tag,
 		zlog.Str("dev_tag", m.Tag), zlog.Str("profile", "conf/"+m.Env+".yaml"),
+		zlog.Str("listen", cfg.Service.Addr),
 		zlog.Str("not_done", "register in Nacos, consume events, relay outbox, run delayed tasks, serve metrics"),
 		zlog.Int("tunnels", int64(len(m.Rewrite))), zlog.Str("marker", m.Path))
+	return nil
+}
+
+func loopbackListenAddr(v, defPort string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return net.JoinHostPort("127.0.0.1", defPort)
+	}
+	if !strings.Contains(v, ":") {
+		return net.JoinHostPort("127.0.0.1", v)
+	}
+	host, port, err := net.SplitHostPort(v)
+	if err != nil {
+		return v
+	}
+	if isLoopback(host) {
+		return v
+	}
+	return net.JoinHostPort("127.0.0.1", port)
 }
 
 // inTakeover says whether this process is the takeover instance of its
@@ -257,8 +285,9 @@ func (g *instanceGuard) allowTakeover(addr string) bool {
 // plus the takeover group's instances with a valid tag on the node's tunnel
 // ports. Refused instances are logged once per address.
 func mergeInstances(baseline, takeovers []nacosx.Instance, g *instanceGuard) []discovery.Instance {
+	weights := scaleInstanceWeights(baseline, takeovers)
 	out := make([]discovery.Instance, 0, len(baseline)+len(takeovers))
-	for _, in := range baseline {
+	for i, in := range baseline {
 		if tag := in.Metadata[devroute.TagMetadata]; tag != "" {
 			refused(in.Addr, "a baseline instance claims a dev-tag")
 			continue
@@ -267,9 +296,10 @@ func mergeInstances(baseline, takeovers []nacosx.Instance, g *instanceGuard) []d
 			refused(in.Addr, "a baseline instance outside the Pod network (someone registered their own address?)")
 			continue
 		}
-		out = append(out, discovery.NewInstance("tcp", in.Addr, int(in.Weight), in.Metadata))
+		out = append(out, discovery.NewInstance("tcp", in.Addr, weights[i], in.Metadata))
 	}
-	for _, in := range takeovers {
+	baseLen := len(baseline)
+	for i, in := range takeovers {
 		tag := in.Metadata[devroute.TagMetadata]
 		if !devroute.ValidTag(tag) {
 			continue
@@ -278,7 +308,7 @@ func mergeInstances(baseline, takeovers []nacosx.Instance, g *instanceGuard) []d
 			refused(in.Addr, "a takeover instance not on the node's tunnel ports")
 			continue
 		}
-		out = append(out, discovery.NewInstance("tcp", in.Addr, int(in.Weight), in.Metadata))
+		out = append(out, discovery.NewInstance("tcp", in.Addr, weights[baseLen+i], in.Metadata))
 	}
 	return out
 }

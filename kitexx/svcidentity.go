@@ -13,8 +13,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/gopkg/cloud/metainfo"
@@ -118,23 +120,40 @@ func (c ServiceIdentityConfig) jwksURL() string {
 	return defaultJWKSURL
 }
 
-func (c ServiceIdentityConfig) namespaces() map[string]bool {
+func (c ServiceIdentityConfig) namespaces() (allowed map[string]bool, source string) {
 	list := c.Namespaces
-	if len(list) == 0 {
+	if len(list) > 0 {
+		source = "service_identity.namespaces"
+	} else {
 		for _, s := range strings.Split(os.Getenv("SERVICE_IDENTITY_NAMESPACES"), ",") {
 			if s = strings.TrimSpace(s); s != "" {
 				list = append(list, s)
 			}
 		}
+		if len(list) > 0 {
+			source = "SERVICE_IDENTITY_NAMESPACES"
+		}
 	}
 	if len(list) == 0 {
-		return nil
+		if podNS := strings.TrimSpace(os.Getenv(PodNamespaceEnv)); podNS != "" {
+			base := strings.TrimSuffix(podNS, ProviderNamespaceSuffix)
+			list = []string{base, base + ProviderNamespaceSuffix}
+			source = PodNamespaceEnv
+		}
+	}
+	if len(list) == 0 {
+		return nil, ""
 	}
 	out := map[string]bool{}
 	for _, s := range list {
-		out[s] = true
+		if s = strings.TrimSpace(s); s != "" {
+			out[s] = true
+		}
 	}
-	return out
+	if len(out) == 0 {
+		return nil, ""
+	}
+	return out, source
 }
 
 // ---- client: attach this pod's token ----
@@ -218,16 +237,21 @@ func VerifiedCaller(ctx context.Context) string {
 	return v
 }
 
-// jwks holds the cluster's public keys, refreshed every ten minutes and on
-// an unknown kid (at most every 30 seconds).
-type jwks struct {
-	url     string
-	dir     string
-	client  *http.Client
-	mu      sync.Mutex
+type jwksSnapshot struct {
 	keys    map[string]*rsa.PublicKey
 	fetched time.Time
-	tried   time.Time
+}
+
+// jwks holds the cluster's public keys in an immutable snapshot read lock-free
+// on the request path, refreshed in the background when older than ten minutes
+// or when an unknown kid arrives (at most once every 30 seconds).
+type jwks struct {
+	url        string
+	dir        string
+	client     *http.Client
+	snap       atomic.Pointer[jwksSnapshot]
+	lastTryNs  atomic.Int64
+	refreshing atomic.Bool
 }
 
 func newJWKS(url, dir string) (*jwks, error) {
@@ -237,11 +261,16 @@ func newJWKS(url, dir string) (*jwks, error) {
 	} else if strings.HasPrefix(url, "https://kubernetes.default") {
 		return nil, fmt.Errorf("kitexx: service_identity: %s: %w (is the projected volume mounted?)", filepath.Join(dir, "ca.crt"), err)
 	}
-	return &jwks{url: url, dir: dir, keys: map[string]*rsa.PublicKey{},
-		client: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}}, nil
+	j := &jwks{
+		url: url, dir: dir,
+		client: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}},
+	}
+	j.snap.Store(&jwksSnapshot{keys: map[string]*rsa.PublicKey{}})
+	return j, nil
 }
 
 func (j *jwks) fetch() error {
+	j.lastTryNs.Store(time.Now().UnixNano())
 	req, err := http.NewRequest(http.MethodGet, j.url, nil)
 	if err != nil {
 		return err
@@ -280,21 +309,40 @@ func (j *jwks) fetch() error {
 	if len(keys) == 0 {
 		return errors.New("jwks: no RSA key")
 	}
-	j.keys, j.fetched = keys, time.Now()
+	j.snap.Store(&jwksSnapshot{keys: keys, fetched: time.Now()})
 	return nil
 }
 
-func (j *jwks) key(kid string) (*rsa.PublicKey, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	k, ok := j.keys[kid]
-	stale := time.Since(j.fetched) > 10*time.Minute
-	if (!ok || stale) && time.Since(j.tried) > 30*time.Second {
-		j.tried = time.Now()
+func (j *jwks) triggerRefresh() {
+	now := time.Now().UnixNano()
+	last := j.lastTryNs.Load()
+	if now-last <= int64(30*time.Second) {
+		return
+	}
+	if !j.lastTryNs.CompareAndSwap(last, now) {
+		return
+	}
+	if !j.refreshing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer j.refreshing.Store(false)
 		if err := j.fetch(); err != nil {
 			zlog.Warn("service identity: cannot read the cluster's public keys; keeping the last ones", zlog.Err(err))
 		}
-		k, ok = j.keys[kid]
+	}()
+}
+
+func (j *jwks) key(kid string) (*rsa.PublicKey, error) {
+	var k *rsa.PublicKey
+	var ok bool
+	stale := true
+	if s := j.snap.Load(); s != nil {
+		k, ok = s.keys[kid]
+		stale = s.fetched.IsZero() || time.Since(s.fetched) > 10*time.Minute
+	}
+	if !ok || stale {
+		j.triggerRefresh()
 	}
 	if !ok {
 		return nil, errors.New("unknown key")
@@ -351,8 +399,17 @@ func ServiceIdentityCheck(cfg ServiceIdentityConfig) (endpoint.Middleware, error
 		zlog.Warn("service identity: cannot read the cluster's public keys yet; will retry", zlog.Err(err))
 	}
 	checker := &serviceTokenChecker{keys: keys, issuer: cfg.issuer(), audience: cfg.audience()}
-	allowedNS := cfg.namespaces()
-	zlog.Info("service identity check on", zlog.Str("mode", mode))
+	allowedNS, nsSource := cfg.namespaces()
+	if allowedNS == nil {
+		zlog.Warn("service identity: no namespaces configured; accepting ServiceAccounts from any namespace (set service_identity.namespaces, SERVICE_IDENTITY_NAMESPACES, or POD_NAMESPACE)", zlog.Str("mode", mode))
+	} else {
+		nsList := make([]string, 0, len(allowedNS))
+		for ns := range allowedNS {
+			nsList = append(nsList, ns)
+		}
+		sort.Strings(nsList)
+		zlog.Info("service identity check on", zlog.Str("mode", mode), zlog.Any("namespaces", nsList), zlog.Str("namespaces_from", nsSource))
+	}
 	return func(next endpoint.Endpoint) endpoint.Endpoint {
 		return func(ctx context.Context, req, resp any) error {
 			method, from := "", ""

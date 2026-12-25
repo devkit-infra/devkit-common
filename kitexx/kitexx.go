@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -292,7 +293,9 @@ func Bootstrap(cfg *Config) error {
 		}
 	}
 	bridgeKlog(zlog.Init(cfg.Log))
-	applyTakeover(cfg)
+	if err := applyTakeover(cfg); err != nil {
+		return err
+	}
 	if err := initTracing(*cfg); err != nil {
 		return err
 	}
@@ -331,7 +334,7 @@ func initTracing(cfg Config) error {
 		ratio = *cfg.Otel.SampleRatio
 	}
 	zlog.Info("tracing on", zlog.Str("endpoint", cfg.Otel.Endpoint), zlog.Float("sample_ratio", ratio))
-	OnShutdown("tracing flush", func() error {
+	OnShutdownStage(StageInfra, "tracing flush", func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return shutdown(ctx)
@@ -423,26 +426,38 @@ func ClientOptions(cfg Config) ([]client.Option, error) {
 // gives in-flight requests up to drain_timeout. Only after all of that does
 // svr.Run return, which is when the OnShutdown hooks run.
 func (rt *Runtime) Run(svr server.Server) error {
-	if err := rt.checkIdempotencyStore(svr.GetServiceInfos()); err != nil {
-		zlog.Error("cannot start", zlog.Err(err))
+	abort := func(msg string, err error) error {
+		zlog.Error(msg, zlog.Err(err))
+		RunShutdownHooks()
+		nacosCloseShared()
+		zlog.Sync()
 		return err
 	}
+	if err := rt.checkIdempotencyStore(svr.GetServiceInfos()); err != nil {
+		return abort("cannot start", err)
+	}
+	ctx, stop := SignalContext(context.Background())
+	defer stop()
 	// The dependency gate (idldeps.go): the services this one calls must be
 	// there, at the IDL generation this release was built against, before
 	// anything starts — the consumers included.
-	if err := WaitIDLDeps(rt.Config); err != nil {
-		zlog.Error("cannot start", zlog.Err(err))
-		return err
+	if err := WaitIDLDepsContext(ctx, rt.Config); err != nil {
+		return abort("cannot start", err)
+	}
+	if ctx.Err() != nil {
+		return abort("stopped before starting", ctx.Err())
 	}
 	if err := RunStarters(rt); err != nil {
-		zlog.Error("cannot start", zlog.Err(err))
-		return err
+		return abort("cannot start", err)
 	}
 	if rt.Kafka != nil && !inTakeover(rt.Config) {
 		if err := rt.Kafka.Start(context.Background()); err != nil {
-			zlog.Error("cannot start consumers", zlog.Err(err))
-			return err
+			return abort("cannot start consumers", err)
 		}
+	}
+	stop()
+	if ctx.Err() != nil {
+		return abort("stopped before starting", ctx.Err())
 	}
 	return Run(svr, rt.Config)
 }
@@ -526,6 +541,7 @@ func LoggingMiddleware() endpoint.Middleware {
 			case answered:
 				zlog.Ctx(ctx).Info("rpc", append(fields, zlog.Int("code", code))...)
 			case err != nil:
+				err = sanitizeWireError(err)
 				zlog.Ctx(ctx).Error("rpc", append(fields, zlog.Err(err))...)
 			default:
 				zlog.Ctx(ctx).Info("rpc", fields...)
@@ -533,6 +549,22 @@ func LoggingMiddleware() endpoint.Middleware {
 			return err
 		}
 	}
+}
+
+// sanitizeWireError masks bound SQL values quoted in MySQL error text before
+// an unhandled error leaves the handler toward logs, spans, or calling
+// services. When the error text carries no quoted SQL literal, err is returned
+// untouched so sentinel comparisons (err == boom) keep working.
+func sanitizeWireError(err error) error {
+	if err == nil {
+		return nil
+	}
+	raw := err.Error()
+	masked := mysqlx.MaskValues(raw)
+	if masked == raw {
+		return err
+	}
+	return errors.New(masked)
 }
 
 // serviceFault says whether a business code is one of 5000-5999: the

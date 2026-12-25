@@ -25,11 +25,13 @@ func DLQFlag() ([]string, bool) {
 // list` runs it inside the service's own pod, with its configuration.
 func (rt *Runtime) RunDLQ(args []string) int {
 	defer zlog.Sync()
+	ctx, stop := SignalContext(context.Background())
+	defer stop()
 	code := 0
 	if rt.Kafka == nil {
 		os.Stderr.WriteString("kafka.enabled is false: this service has no dead-letter queues\n")
 		code = 1
-	} else if err := rt.Kafka.DLQ(context.Background(), args, os.Stdout); err != nil {
+	} else if err := rt.Kafka.DLQ(ctx, args, os.Stdout); err != nil {
 		os.Stderr.WriteString("dlq: " + err.Error() + "\n")
 		code = 1
 	}

@@ -2,7 +2,9 @@ package kitexx
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -54,7 +56,7 @@ func Nacos(cfg Config) (*nacosx.Client, error) {
 // environment uses Nacos, a developer's machine too, so there the first thing
 // to say is how to start one; an account that Nacos rejects needs no hint.
 func withNacosHint(err error) error {
-	if !strings.Contains(err.Error(), "cannot reach Nacos") {
+	if !errors.Is(err, nacosx.ErrUnreachable) && !strings.Contains(err.Error(), "cannot reach Nacos") {
 		return err
 	}
 	if config.IsLocal() {
@@ -176,9 +178,10 @@ func (r *nacosResolver) Resolve(_ context.Context, desc string) (discovery.Resul
 		if err != nil {
 			return discovery.Result{}, err
 		}
+		weights := scaleInstanceWeights(list)
 		instances := make([]discovery.Instance, 0, len(list))
-		for _, in := range list {
-			instances = append(instances, discovery.NewInstance("tcp", in.Addr, int(in.Weight), in.Metadata))
+		for i, in := range list {
+			instances = append(instances, discovery.NewInstance("tcp", in.Addr, weights[i], in.Metadata))
 		}
 		return discovery.Result{Cacheable: true, CacheKey: desc, Instances: instances}, nil
 	}
@@ -207,3 +210,33 @@ func (r *nacosResolver) Diff(cacheKey string, prev, next discovery.Result) (disc
 }
 
 func (r *nacosResolver) Name() string { return r.name }
+
+// scaleInstanceWeights converts Nacos float64 weights into integer weights for
+// Kitex's balancer. When every positive weight is already an integer >= 1, the
+// numbers stay as they are; when any positive weight is fractional or below 1
+// (e.g. 0.5 in the Nacos console), all positive weights are scaled by 100 and
+// clamped to at least 1 so sub-1 instances receive proportional traffic instead
+// of being truncated to 0 and dropped.
+func scaleInstanceWeights(lists ...[]nacosx.Instance) []int {
+	scale := 1.0
+	total := 0
+	for _, list := range lists {
+		total += len(list)
+		for _, in := range list {
+			if in.Weight > 0 && (in.Weight < 1 || in.Weight != math.Trunc(in.Weight)) {
+				scale = 100.0
+			}
+		}
+	}
+	out := make([]int, 0, total)
+	for _, list := range lists {
+		for _, in := range list {
+			if in.Weight <= 0 {
+				out = append(out, 0)
+				continue
+			}
+			out = append(out, max(int(math.Round(in.Weight*scale)), 1))
+		}
+	}
+	return out
+}

@@ -104,7 +104,6 @@ type options struct {
 	migrations string
 	models     []any
 	topics     []string
-	realm      authx.Realm
 }
 
 // WithFreshDatabase gives the test a database of its own, created for it and

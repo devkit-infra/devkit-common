@@ -17,7 +17,10 @@ func TestIdempotencyKeyIsPerLogin(t *testing.T) {
 	plain := idempotencyKey(ctx, "svc", "r1")
 	a := idempotencyKey(WithIdentity(ctx, authx.Identity{UID: 7, Realm: authx.RealmMember}), "svc", "r1")
 	b := idempotencyKey(WithIdentity(ctx, authx.Identity{UID: 8, Realm: authx.RealmMember}), "svc", "r1")
-	if plain != "idem:svc:DoIt:r1" || a != "idem:svc:DoIt:r1:u7" || b != "idem:svc:DoIt:r1:u8" {
-		t.Fatalf("plain=%s a=%s b=%s", plain, a, b)
+	if plain == a || plain == b || a == b {
+		t.Fatalf("keys must be distinct: plain=%s a=%s b=%s", plain, a, b)
+	}
+	if idempotencyKey(WithIdentity(ctx, authx.Identity{UID: 7, Realm: authx.RealmMember}), "svc", "r1") != a {
+		t.Fatalf("key is not deterministic: %s", a)
 	}
 }

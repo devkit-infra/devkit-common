@@ -94,12 +94,18 @@ func ClientIP(ctx context.Context) string {
 type ClientConfig struct {
 	Device DeviceConfig `yaml:"device"`
 	// TrustedProxies lists, as CIDRs, the proxies in front of the service
-	// besides the private networks and loopback, which are always trusted
-	// (the ingress, a load balancer in the VPC): a CDN the traffic comes
-	// through, such as Cloudflare's ranges. The client IP is the rightmost
-	// address of X-Forwarded-For that is not a trusted proxy; whatever a
-	// client puts in front of it is ignored. X-Real-IP is never read.
+	// besides the private networks and loopback (which TrustPrivateProxies
+	// includes by default): a CDN the traffic comes through, such as
+	// Cloudflare's ranges. The client IP is the rightmost address of
+	// X-Forwarded-For that is not a trusted proxy; whatever a client puts in
+	// front of it is ignored. X-Real-IP is never read.
 	TrustedProxies []string `yaml:"trusted_proxies"`
+	// TrustPrivateProxies includes RFC1918, ULA, and loopback networks in
+	// TrustedProxies (default true: cluster ingress and VPC load balancers).
+	// Set false when untrusted clients can connect from private addresses
+	// (office VPN, L4 load balancer preserving source IPs, direct Pod peers)
+	// and list only the actual reverse proxies in trusted_proxies.
+	TrustPrivateProxies *bool `yaml:"trust_private_proxies"`
 	// Edges is how the CDNs the service is published through identify
 	// themselves, so that the client IP is taken from what they wrote and
 	// never from where the connection came from. See EdgesConfig.
@@ -109,10 +115,16 @@ type ClientConfig struct {
 // defaultTrustedProxies are always trusted: the cluster, the VPC, loopback.
 var defaultTrustedProxies = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128", "fc00::/7"}
 
-// Trusted returns the trusted proxy networks: the defaults plus
-// client.trusted_proxies; an entry that is not a CIDR or an IP is an error.
+// Trusted returns the trusted proxy networks: the private defaults (unless
+// trust_private_proxies is false) plus client.trusted_proxies; an entry that
+// is not a CIDR or an IP is an error.
 func (c ClientConfig) Trusted() ([]*net.IPNet, error) {
-	return parseCIDRs("client.trusted_proxies", append(append([]string{}, defaultTrustedProxies...), c.TrustedProxies...))
+	var list []string
+	if c.TrustPrivateProxies == nil || *c.TrustPrivateProxies {
+		list = append(list, defaultTrustedProxies...)
+	}
+	list = append(list, c.TrustedProxies...)
+	return parseCIDRs("client.trusted_proxies", list)
 }
 
 // parseCIDRs parses networks; a bare address is its own /32 or /128.

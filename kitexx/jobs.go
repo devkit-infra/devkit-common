@@ -48,13 +48,16 @@ func (rt *Runtime) RunJob(name string) int {
 	if err := jobx.Validate(jobs); err != nil {
 		zlog.Error("jobs", zlog.Err(err))
 		RunShutdownHooks()
+		nacosCloseShared()
 		return 1
 	}
 	var lock jobx.Locker
 	if rt.Redis != nil {
 		lock = rt.Redis
 	}
-	err := jobx.Execute(context.Background(), rt.Config.Service.Name, jobs, name, lock)
+	ctx, stop := SignalContext(context.Background())
+	defer stop()
+	err := jobx.Execute(ctx, rt.Config.Service.Name, jobs, name, lock)
 	RunShutdownHooks()
 	nacosCloseShared()
 	if err != nil {

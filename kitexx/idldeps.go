@@ -2,6 +2,7 @@ package kitexx
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -166,9 +167,10 @@ func RegistrationMetadata(base map[string]string) map[string]string {
 const DepsGateEnv = "DEPS_GATE"
 
 var (
-	depsGateTimeout = 10 * time.Minute
-	depsGatePoll    = 2 * time.Second
-	depsGateLogEach = 30 * time.Second
+	depsGateTimeout          = 10 * time.Minute
+	depsGatePoll             = 2 * time.Second
+	depsGateLogEach          = 30 * time.Second
+	depsGateZeroInstanceWait = time.Minute
 )
 
 // lookupFunc is nacosx.Client.Lookup: the usable instances of a service,
@@ -179,6 +181,12 @@ type lookupFunc func(service string) ([]nacosx.Instance, error)
 // with the reason, and the warnings about instances that could not be
 // judged (built before idl.deps, or depending on this service too).
 func (d IDLDeps) unmet(lookup lookupFunc) (unmet, warnings []string) {
+	u, w, _ := d.evaluate(lookup, nil, false)
+	return u, w
+}
+
+func (d IDLDeps) evaluate(lookup lookupFunc, sawInstance map[string]bool, allowColdZero bool) (unmet, warnings []string, seenNow map[string]bool) {
+	seenNow = map[string]bool{}
 	for _, name := range d.depNames() {
 		need := d.Deps[name]
 		list, err := lookup(name)
@@ -187,9 +195,14 @@ func (d IDLDeps) unmet(lookup lookupFunc) (unmet, warnings []string) {
 			continue
 		}
 		if len(list) == 0 {
+			if allowColdZero && (sawInstance == nil || !sawInstance[name]) {
+				warnings = append(warnings, fmt.Sprintf("%s: no usable instance registered (cold start): not waited for", name))
+				continue
+			}
 			unmet = append(unmet, fmt.Sprintf("%s: no usable instance registered", name))
 			continue
 		}
+		seenNow[name] = true
 		for _, in := range list {
 			if theirs := in.Metadata[MetaIDLDeps]; theirs != "" && d.Self != "" && containsName(theirs, d.Self) {
 				// Two services that wait for each other would wait forever;
@@ -212,7 +225,7 @@ func (d IDLDeps) unmet(lookup lookupFunc) (unmet, warnings []string) {
 			}
 		}
 	}
-	return unmet, warnings
+	return unmet, warnings, seenNow
 }
 
 func containsName(list, name string) bool {
@@ -232,6 +245,12 @@ func containsName(list, name string) bool {
 // at once, saying why, on a developer's machine, without Nacos, with
 // DEPS_GATE=off, and when the binary carries no idl.deps.
 func WaitIDLDeps(cfg Config) error {
+	return WaitIDLDepsContext(context.Background(), cfg)
+}
+
+// WaitIDLDepsContext is WaitIDLDeps bounded by ctx (for example SIGTERM while
+// waiting for a dependency to deploy).
+func WaitIDLDepsContext(ctx context.Context, cfg Config) error {
 	d := idlDeps
 	switch {
 	case cfg.RegistryDisabled:
@@ -253,19 +272,33 @@ func WaitIDLDeps(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return waitIDLDeps(d, cli.Lookup, depsGateTimeout, depsGatePoll)
+	return waitIDLDepsContext(ctx, d, cli.Lookup, depsGateTimeout, depsGatePoll)
 }
 
 func waitIDLDeps(d IDLDeps, lookup lookupFunc, timeout, poll time.Duration) error {
+	return waitIDLDepsContext(context.Background(), d, lookup, timeout, poll)
+}
+
+func waitIDLDepsContext(ctx context.Context, d IDLDeps, lookup lookupFunc, timeout, poll time.Duration) error {
 	start := time.Now()
 	deadline := start.Add(timeout)
+	zeroWait := depsGateZeroInstanceWait
+	sawInstance := map[string]bool{}
 	var lastLog time.Time
 	for attempt := 1; ; attempt++ {
-		unmet, warnings := d.unmet(lookup)
+		allowColdZero := zeroWait > 0 && time.Since(start) >= zeroWait && time.Now().Before(deadline)
+		unmet, warnings, seenNow := d.evaluate(lookup, sawInstance, allowColdZero)
+		for k := range seenNow {
+			sawInstance[k] = true
+		}
 		if len(unmet) == 0 {
 			fields := []zlog.Field{zlog.Int("idl_gen", int64(d.SelfGen)), zlog.Int("deps", int64(len(d.Deps))), zlog.Dur("waited", time.Since(start).Round(time.Millisecond))}
 			if len(warnings) > 0 {
 				fields = append(fields, zlog.Any("not_judged", warnings))
+				if allowColdZero {
+					zlog.Warn("deps gate open (cold start: dependencies without instances skipped after bounded wait)", fields...)
+					return nil
+				}
 			}
 			zlog.Info("deps gate open", fields...)
 			return nil
@@ -281,6 +314,12 @@ func waitIDLDeps(d IDLDeps, lookup lookupFunc, timeout, poll time.Duration) erro
 		if time.Now().After(deadline) {
 			return fmt.Errorf("kitexx: deps gate: after %s still waiting for %s", timeout, strings.Join(unmet, "; "))
 		}
-		time.Sleep(poll)
+		t := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return fmt.Errorf("kitexx: deps gate: %w", ctx.Err())
+		case <-t.C:
+		}
 	}
 }

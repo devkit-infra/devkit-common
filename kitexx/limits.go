@@ -12,6 +12,7 @@ import (
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 	"github.com/cloudwego/kitex/server"
 
+	"github.com/sezznaw/devkit-common/config"
 	"github.com/sezznaw/devkit-common/metricsx"
 	"github.com/sezznaw/devkit-common/zlog"
 )
@@ -28,16 +29,21 @@ import (
 // Kitex 自带的限流器，因为它直接断连接，客户端分不出是过载还是崩了。
 type LimitsConfig struct {
 	// MaxInFlight caps the requests one instance handles at the same time;
-	// the next one is refused at once with 5003. Default 1000; 0 is no cap
-	// (not advised: a stalled downstream then piles up goroutines).
+	// the next one is refused at once with 5003. Default 1000 (when 0); a
+	// negative value disables the cap (not advised: a stalled downstream then
+	// piles up goroutines).
 	MaxInFlight int `yaml:"max_in_flight"`
 	// MaxQPS caps the requests one instance accepts per second (counted in
-	// 100ms windows, so a burst of a tenth of it passes). Default off; set it
-	// when the service has a known capacity.
+	// 100ms sub-windows for >= 10 QPS without truncating non-multiples of 10,
+	// or 1s windows below 10 QPS). Default off; set it when the service has a
+	// known capacity.
 	MaxQPS int `yaml:"max_qps"`
 	// MaxConnections caps the open connections (Kitex's limiter: a connection
 	// over the cap is closed). Default 10000.
 	MaxConnections int `yaml:"max_connections"`
+	// HandlerTimeout bounds one RPC handler execution with a context deadline
+	// when > 0. Default off (callers supply their own rpc_client.timeout).
+	HandlerTimeout config.Duration `yaml:"handler_timeout"`
 }
 
 func (c LimitsConfig) inFlight() int {
@@ -65,12 +71,11 @@ const CodeBusy int32 = 5003
 // instance, both answered with CodeBusy. rt.Options installs it first in
 // the chain, so a refused request costs nothing else.
 func Limits(cfg LimitsConfig) endpoint.Middleware {
-	l := &limiter{maxInFlight: int64(cfg.inFlight()), maxQPS: cfg.MaxQPS}
-	if l.maxQPS > 0 {
-		l.perWindow = int64(l.maxQPS) / 10
-		if l.perWindow < 1 {
-			l.perWindow = 1
-		}
+	l := &limiter{maxInFlight: int64(cfg.inFlight()), maxQPS: cfg.MaxQPS, timeout: cfg.HandlerTimeout.Or(0)}
+	if l.maxQPS >= 10 {
+		l.windowDur = 100 * time.Millisecond
+	} else if l.maxQPS > 0 {
+		l.windowDur = time.Second
 	}
 	return func(next endpoint.Endpoint) endpoint.Endpoint {
 		return func(ctx context.Context, req, resp interface{}) error {
@@ -84,6 +89,11 @@ func Limits(cfg LimitsConfig) endpoint.Middleware {
 			if l.maxQPS > 0 && !l.take() {
 				return l.refuse(ctx, "qps", "服务忙，请稍后重试")
 			}
+			if l.timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, l.timeout)
+				defer cancel()
+			}
 			return next(ctx, req, resp)
 		}
 	}
@@ -92,25 +102,34 @@ func Limits(cfg LimitsConfig) endpoint.Middleware {
 type limiter struct {
 	maxInFlight int64
 	inFlight    atomic.Int64
+	timeout     time.Duration
 
 	maxQPS    int
-	perWindow int64
+	windowDur time.Duration
 	mu        sync.Mutex
-	window    int64 // unix 100ms slot
+	window    int64
 	count     int64
 
 	warnedAt atomic.Int64
 }
 
-// take counts one request against the current 100ms window.
+// take counts one request against the current window.
 func (l *limiter) take() bool {
-	slot := time.Now().UnixNano() / int64(100*time.Millisecond)
+	slot := time.Now().UnixNano() / int64(l.windowDur)
+	limit := int64(l.maxQPS)
+	if l.windowDur == 100*time.Millisecond {
+		sub := slot % 10
+		if sub < 0 {
+			sub += 10
+		}
+		limit = (int64(l.maxQPS) + sub) / 10
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if slot != l.window {
 		l.window, l.count = slot, 0
 	}
-	if l.count >= l.perWindow {
+	if l.count >= limit {
 		return false
 	}
 	l.count++

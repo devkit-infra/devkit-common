@@ -91,11 +91,10 @@ func (rt *Runtime) EnsureFrameworkTables() error {
 	if rt.Redis == nil {
 		return create(ctx)
 	}
-	err := redisx.WithLock(ctx, rt.Redis, "auto-migrate", 2*time.Minute, create, redisx.Wait(5*time.Minute))
-	if errors.Is(err, redisx.ErrLockLost) {
-		return nil
+	if err := redisx.WithLock(ctx, rt.Redis, "auto-migrate", 2*time.Minute, create, redisx.Wait(5*time.Minute)); err != nil {
+		return fmt.Errorf("kitexx: ensure framework tables: %w", err)
 	}
-	return err
+	return nil
 }
 
 // AutoMigrate brings the tables of the given models (the project's
@@ -122,8 +121,8 @@ func (rt *Runtime) EnsureFrameworkTables() error {
 //   - Every field must carry an explicit `type:` in its gorm tag; the
 //     column type is a decision, not GORM's default. A model without one is
 //     refused before anything is touched.
-//   - Runs under a Redis lock when Redis is on, so the replicas and the
-//     other services starting at the same time take turns and nobody sees a
+//   - Runs under a Redis lock when Redis is on, so the replicas of this
+//     service starting at the same time take turns and nobody sees a
 //     half-made table. Without Redis it runs unlocked, with a warning.
 //   - Logs every difference it finds and fixes ("auto migrate: bet: columns
 //     added [settle_time]"), and says so when there is nothing to do.
@@ -248,15 +247,10 @@ func (rt *Runtime) AutoMigrate(models ...any) error {
 		zlog.Warn("auto migrate: redis is off, migrating without a lock (two instances starting together may both alter the table)")
 		return run(ctx)
 	}
-	err = redisx.WithLock(ctx, rt.Redis, "auto-migrate", 2*time.Minute, run, redisx.Wait(5*time.Minute))
-	if errors.Is(err, redisx.ErrLockLost) {
-		// The lock's ttl is refreshed while run runs; losing it means Redis
-		// went away. The DDL itself is done or not; MySQL does not roll it
-		// back. Say so and let the service start.
-		zlog.Warn("auto migrate: lock lost while migrating (redis went away); the tables are as far as the migration got")
-		return nil
+	if err := redisx.WithLock(ctx, rt.Redis, "auto-migrate", 2*time.Minute, run, redisx.Wait(5*time.Minute)); err != nil {
+		return fmt.Errorf("kitexx: auto migrate: %w", err)
 	}
-	return err
+	return nil
 }
 
 // tablePlan is what AutoMigrate would do to one table.
