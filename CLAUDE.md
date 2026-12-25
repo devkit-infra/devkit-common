@@ -150,19 +150,26 @@ same way.
     (JSON is one line regardless). There is no limit on the size of a whole
     record, only per value (`max_field_bytes`).
 - `config`: `Load(dir, &cfg)` reads `<dir>/<APP_ENV>.yaml` (default `local`: a developer's machine; the
-  deployed environments are `dev`, `uat` and `prod`)
-  and expands `${VAR}` from the environment *before* YAML parsing; `${VAR:-default}`
-  (v0.23.0, `Expand`) takes the default when unset or empty, so conf/local.yaml
-  carries the local stack's values (nacos/nacos, tenant_a, ...) and `make run`
-  needs no exports. The owner hit "using password: NO" on 2026-10-07 because
-  MYSQL_PASSWORD was not exported; this is the fix.
+  deployed environments are `dev`, `uat` and `prod`), parses into `yaml.Node`
+  first, and expands `${VAR}`, `${VAR:-default}` and `${VAR:?message}` inside
+  scalar values only (preserving bare `$` literals and quotes/backslashes in
+  environment values; unknown `${...}` forms are errors). `TakeoverMarker`
+  includes `Version` (`config.TakeoverVersion = 1`, pinned by
+  `config/testdata/takeover_marker.json`).
 - `kitexx` shutdown design, which is easy to get wrong: Kitex's `Stop()` runs
   its own shutdown hooks, then deregisters, then closes the listener and
   drains, and `svr.Run()` returns only after all that. Therefore (1)
   `delayedRegistry` wraps the Nacos registry and sleeps *after* the real
   `Deregister`, because callers still hold the instance in their cache;
-  (2) `OnShutdown` hooks are ours and run after `svr.Run()` returns, never via
-  `server.RegisterShutdownHook`, which fires while requests are still served;
+  (2) shutdown hooks run in four explicit stages (`StageIngress` ->
+  `StageWorkers` -> `StageService` -> `StageInfra`, LIFO within each stage,
+  with per-hook and total timeout budgets) so callback listeners, Kafka
+  consumers, delayed-task pollers and the outbox relay stop before service
+  `OnShutdown` hooks and before Kafka/ID/Redis/MySQL/tracing close;
+  `NewRuntime` and `Runtime.Run` roll back registered hooks on start-up
+  failures, and `SignalContext` forwards `SIGINT`/`SIGTERM` (plus `SIGHUP`
+  unless ignored) into `WaitIDLDepsContext`, `RunJob`, `RunVerify`, and
+  `RunDLQ`;
   (3) `shutdown.deregister_wait` is a `*config.Duration` so an explicit `0s`
   differs from "unset" (default 3s).
 - `nacosx/services.go`: `WatchServices`, the owner's requirement that every service logs who came,
@@ -384,7 +391,11 @@ same way.
   1062 / 1366 / 1292 texts in the *logged copy* of the error (greedy
   regexes, the value may hold quotes) and in the span's; the error returned to the caller is
   never touched, services match on its text. `MaskValues(text)` is the same
-  for code that has only the text. `logvalues_test.go` runs every
+  for code that has only the text, and `kitexx` (`LoggingMiddleware`,
+  `ServerTracing`, `ClientTracing`, `klog.go`) applies it to unhandled errors
+  leaving a handler so quoted SQL bound values never reach RPC logs, spans, or
+  calling services while handlers inside the server still see the raw driver
+  error. `logvalues_test.go` runs every
   statement shape on a DryRun handle; the duplicate-key case is a subtest of
   `TestAgainstMySQL` (from the time CI's mysql job picked its tests by name;
   it runs every test now, see Commands).
@@ -422,25 +433,33 @@ same way.
   pod and the startupProbe keeps waiting) until every dependency has usable instances at
   `idl.gen >= need`. Rules decided with the owner (2026-10-18): off on local / registry_disabled /
   `DEPS_GATE=off`; an instance without `idl.gen` is *not* waited for (transition), neither is a
-  dependency whose `idl.deps` names this service (cycle); `--verify` has the same check
+  dependency whose `idl.deps` names this service (cycle), and a dependency that has zero instances
+  registered from the start opens with a cold-start WARN after a bounded wait (`depsGateZeroInstanceWait`,
+  60s) so mutually dependent services starting from zero do not deadlock; `--verify` has the same check
   (`idl-deps`). `verifyx.Run` retries a failing check for `RetryFor` (RunVerify: 2m every 10s).
   Tests fake the lookup (`waitIDLDeps(d, lookup, ...)`), nothing needs a Nacos.
 - `kitexx/idempotency.go`: the owner's API rule "money and state-changing
   requests carry a request_id" made automatic. A method is idempotent when its
-  Req has a `request_id` field (Kitex getter `GetRequestId`); the middleware
-  unwraps the `*Args` (`GetFirstArgument`), claims `idem:<service>:<method>:<id>`
-  with SETNX (value `pending`, 24h), keeps the JSON of the `*Result`'s
-  `Success` after a successful call, and on a repeat decodes it into a new
-  value of the Success field's type by reflection (`setSuccess`). Fail closed:
-  no Redis or Redis down is 5002, never a second execution; a handler error
-  deletes the key. Codes 1002 / 1003 / 5002 are in the idl repository's
+  Req has a `request_id` field (Kitex getter `GetRequestId`, max 256 bytes);
+  the middleware unwraps the `*Args` (`GetFirstArgument`), claims a collision-free
+  key (`idem:<service>:<method>:u:<realm>:<uid>:<hash>` for logged-in calls,
+  `idem:<service>:<method>:s:<from>:<hash>` otherwise) under a short renewed
+  lease (`internal/lease`, 60s), keeps the JSON of the `*Result`'s `Success`
+  (pointers, slices, maps, values, or void) alongside a SHA-256 request
+  fingerprint for 24h, replays matching repeats, and refuses parameter
+  mismatches on the same `request_id` with 1001. Fail closed:
+  no Redis or Redis down is 5002, never a second execution; a handler error or
+  business error releases the lease (and an abandoned lease expires in ~60s).
+  Codes 1001 / 1002 / 1003 / 5002 are in the idl repository's
   errors/common.thrift. It is installed by `rt.Options()` unconditionally (count it in
   `TestOptionsWithoutRegistry`); tests use the generated shapes as hand-written
   structs on miniredis.
 - `starrocksx`: database/sql on the go-sql-driver connector (StarRocks is
-  MySQL-protocol), `prepare` rewrites `:tenant` to `?` inserting the tenant at
-  the right argument position (string literals skipped) and refuses non-SELECT
-  or tenant-less statements; `scanRows` maps columns to struct fields by `db`
+  MySQL-protocol), `prepare` scans the SQL respecting quotes, backslash escapes,
+  and `--` / `#` / `/* */` comments, rewrites `:tenant` placeholders outside
+  strings/comments to `?`, and refuses multi-statement `;`, non-SELECT writes
+  (`WITH` DML, `INTO OUTFILE` included), or statements without a real `:tenant`
+  filter; `scanRows` maps columns to struct fields by `db`
   tag / snake_case (error on an unmapped column) or scalars; MaxRows cap.
   Runtime.Report via `openReport` (infra.yaml `starrocks` block for source
   platform; static assumes tenant_a when TENANT_CODE is empty). Tests run
@@ -521,18 +540,16 @@ same way.
   test runs in CI's mysql job like the outbox's.
 - `hertzx.Guard` (installed by New after the request log, before
   RequireLogin): `kitexx.GuardConfig` (`guard:`), `Rate` parses "N/s|m|h" /
-  "off" (YAML unmarshal). Fixed-window counters: Redis INCR+PEXPIRE pipeline
-  on `rl:<svc>:<scope>:<window>` when rt.Redis is set, else an in-memory map
-  (purged when > 10000). Per-route limits come from x-rate-limit in the
-  embedded spec (apidoc `@limit` -> `Limits`, generic `setExtension`), read
-  lazily on the first request (Spec is set after New). Timeout: ctx with
-  deadline into c.Next; afterwards DeadlineExceeded + empty body -> 504/1010.
-  Body size: `server.WithMaxRequestBodySize` in New (guard.max_body_bytes);
-  `SetSpec` raises that server option to the largest x-max-body (apidoc
-  `@maxbody` -> `MaxBodies`; `kitexx.ParseSize`) — Hertz reads it at Run
-  (engine.Init), so SetSpec must precede Run; the guard then 413s/1001 a body
-  over its route's x-max-body or guard.max_body_bytes. Codes 1008 / 1010 in
-  kitexx/guard.go. Tests use ut.PerformRequest with X-Forwarded-For.
+  "off" (empty string stays unset so `PerIP()` keeps its 600/m default).
+  Fixed-window counters (IPv6 addresses grouped by `/64`): Redis INCR+PEXPIRE
+  pipeline bounded by a 150ms timeout and 5s outage cooldown when `rt.Redis` is
+  set, else an O(1) two-generation in-memory map capped at 10,000 keys per
+  generation. Per-route limits, body caps, `@perm`, `@audit` and `@public`
+  normalize Hertz `:param`/`*param` patterns via `openapiPath` to match OpenAPI
+  `{param}` paths, and HTTP method labels/spans normalize to a closed set
+  (`GET`..`OPTIONS` or `other`, unmatched routes as `unmatched`). `hertzx.Run`
+  / `Serve` also execute `rt.OnStart` starters and `rt.Kafka.Start` before
+  accepting traffic.
 - `redisx` lock and cache: `Open` takes an optional service name kept as the
   connection's ClientName; `Namespace(rdb)` reads it back and `keyOf` builds
   `lock:<svc>:<name>` / `cache:<svc>:<name>:<id>`. `WithLock` is a lease
@@ -668,9 +685,14 @@ same way.
   `deny_private_hosts` (v0.80.0) is a `net.Dialer.Control` hook
   (`denyPrivateHosts` in guard.go) judging the resolved address: loopback,
   private, CGNAT 100.64/10, link-local, multicast, unspecified → `ErrPrivateHost`
-  before anything is sent; for providers whose URL is data (sportsbook
-  payment channels' gateway addresses). A proxy from the environment is
-  dialled instead and escapes the check. `Config.Providers
+  before anything is sent; when enabled, environment proxies (`Proxy: nil`) are
+  disabled so the target host itself is always resolved and checked.
+  `max_response_bytes` defaults to 10 MiB (`< 0` unlimited, `ErrResponseTooLarge`),
+  client timeouts count toward the circuit breaker while caller `context.Canceled`
+  is excluded, redirects are disabled on non-`GET`/`HEAD` and strip auth/static
+  headers across hosts or `https->http`, `auth:` signs only the provider's own
+  `scheme+host`, cookie jars are off by default, and `Client.Redact(err)` masks
+  URLs on raw `R()` errors. `Config.Providers
   map[string]httpx.Provider`, built in `Runtime.openProviders`, which also
   enforces the deployment rule: `POD_NAMESPACE` set and not ending in
   `-provider` with providers configured is a start failure (the chart sets
@@ -769,8 +791,11 @@ same way.
   untrusted, or the edge's header), and passed requests production refuses.
   Exported so that such a test runs the production rule, with the `client:`
   section of each of the service's conf files.
-- `s3x`: aws-sdk-go-v2 s3 with `otelaws.AppendMiddlewares`, BaseEndpoint +
-  UsePathStyle (SeaweedFS), static credentials. `Open` does HeadBucket (the
+- `s3x`: aws-sdk-go-v2 s3 with direct OTel client spans (`s3.<op>`, `otelaws`
+  removed), BaseEndpoint + UsePathStyle (SeaweedFS), static credentials. `Get`
+  bounds both response headers and per-read body idle time by `s3.timeout` and
+  `ctx`, `GetBytes` bounds the whole download, and `List` handles the root `""`
+  prefix and paginates up to `limit` (default 1000). `Open` does HeadBucket (the
   bucket must exist; the chart's createBuckets makes them). Since v0.52.0 a
   second, public bucket (`public_bucket`, anonymous-read in the deployment)
   is a second `Client` on the same api/prefix with `baseURL` set (`URL(key)`
@@ -901,8 +926,15 @@ same way.
   reached the wire). app/verify.go changes nothing.
 - `authx` (v0.25.0; owner's design decisions 2026-10-08: a dedicated
   ser-auth, authentication for every realm, authorization elsewhere; members
-  single-session, no guest login; access 15m, refresh 30d): HS256 JWT with
-  claims sub/typ(realm)/sid/jti; Redis keys `auth:sess:<realm>:<uid>` (current
+  single-session, no guest login; access 15m, refresh 30d): Ed25519 (EdDSA,
+  `kid` header) JWTs by default (with optional legacy HS256 `secret` during
+  migration) carrying claims sub/typ(realm)/sid/jti; `Login` replaces single
+  sessions atomically via Lua, `Refresh`/`RevokeAll`/`Logout` propagate Redis
+  errors without corrupting session sets, `Refresh` extends `auth:sid:<sid>`,
+  `HashPasswordContext`/`VerifyPasswordHashContext` bound waiters
+  (`ErrPasswordBusy`), and `DummyHash` is precomputed so `init` runs no argon2;
+  `hertzx.RequireLogin` answers 503/5001 when Redis fails so temporary outages
+  never log users out; Redis keys `auth:sess:<realm>:<uid>` (current
   sid), `auth:sessions:<realm>:<uid>` (set), `auth:sid:<sid>` (alive marker,
   what Verify and Refresh check), `auth:rt:<sha256(token)>` (refresh record),
   `auth:rtused:<hash>` (retired, for replay detection), `auth:bl:<jti>`

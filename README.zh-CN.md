@@ -12,7 +12,7 @@ go get github.com/sezznaw/devkit-common@latest
 | 包        | 作用 |
 |-----------|------|
 | `zlog`    | 公司统一日志，基于 zap：由编译器检查的强类型字段；给人看的控制台格式（颜色、可点击的 `文件:行号`）和给采集系统的 JSON 格式；带 `trace_id` 的请求级 logger；详见下文 |
-| `config`  | 读取 `conf/<APP_ENV>.yaml`，支持 `${VAR}` 展开（`${VAR:-默认值}` 未设时取默认）；`Dir`/`LoadDefault` 定位 conf 目录；`Duration` 支持 `3s` 这类写法 |
+| `config`  | 读取 `conf/<APP_ENV>.yaml`，先解析 YAML 再在标量节点里展开 `${VAR}`、`${VAR:-默认值}` 与 `${VAR:?必填提示}`；`Dir`/`LoadDefault` 定位 conf 目录；`Duration` 支持 `3s` 这类写法 |
 | `kitexx`  | 服务的 Runtime：配置里开了什么就在注册前打开（`rt.DB`、`rt.Redis`、`rt.Kafka`、`rt.Centrifugo`、`rt.S3`、`rt.Delay`、`rt.ID`、`rt.Report`、`rt.Provider(名字)`），Kitex 服务端/客户端选项（Nacos 注册发现、trace、指标、请求日志、参数校验、幂等、`limits:`），优雅停机，`--job`、`--verify`、`--dlq`；见下文 |
 | `hertzx`  | API（HTTP）服务的同一套：和 `kitexx` 共用配置，带 trace_id 的请求日志一路传到 RPC 服务，recovery、CORS、网关防护（`guard:` 请求体、时限、限流）、客户端设备与 IP（`client:`、`X-Device-Type`）、按 IDL 注解的 `RequireLogin` / `RequirePermission` / `Audit`、`Bind` 校验、加 `{code, msg, data}` 壳的 `OK` / `Fail` / `FailCode`、`/docs`；见下文 |
 | `devroute` | 从开发者本机接管 dev 的一个服务：`X-Dev-Tag` 作为 metainfo 持久值 `DEV_TAG` 跨每一跳，负载均衡器把带 tag 的请求送到同 tag 的接管实例（Nacos 分组 `DEV_TAKEOVER`），带 tag 的请求用调试超时；只在 `APP_ENV=dev` 开。工具是 `devkit takeover`；见下文 |
@@ -51,7 +51,7 @@ kitexx.Run(svr, cfg.Config)
 
 ### `kitexx` 为服务提供了什么
 
-- **优雅退出。** 收到 SIGINT/SIGTERM/SIGHUP 后，服务先从 Nacos 注销，继续服务 `shutdown.deregister_wait`（默认 3 秒）让调用方刷新实例列表，然后关闭监听，给在途请求最多 `shutdown.drain_timeout`（默认 15 秒），最后按注册的相反顺序执行 `OnShutdown` 钩子。这两个值之和要小于平台的强杀超时（Kubernetes 默认 30 秒）。
+- **优雅退出。** 收到 SIGINT/SIGTERM（及未被忽略的 SIGHUP）后，服务先从 Nacos 注销，继续服务 `shutdown.deregister_wait`（默认 3 秒）让调用方刷新实例列表，然后关闭监听，给在途请求最多 `shutdown.drain_timeout`（默认 15 秒），最后按显式阶段（入口监听 → Kafka 消费者、延时任务、outbox 转发器等后台工作者 → 服务的 `OnShutdown` 钩子 → 框架基础设施与 trace 刷盘）带单钩子和总预算时限执行清理。`deregister_wait + drain_timeout` 加清理余量应小于平台的强杀超时（Kubernetes 默认 30 秒）。
 - **统一的日志格式。** Kitex 内部日志和你的日志一样走 zlog（带 `logger=kitex`，`caller` 是 Kitex 里打日志的那一行），handler 的 panic 是一条记录，堆栈放在 `stack` 字段里，JSON 日志采集不会被破坏。
 - **跟随请求的 `trace_id`。** 服务端中间件取调用方传来的 `trace_id`，没有就生成一个，写进这次请求的每一条日志（`zlog.Ctx(ctx)`）；`ClientOptions`（TTHeader 传输）会把它继续传给本服务调用的其他服务，采集系统里用一个 id 就能看到整条调用链。请求日志里还会记录调用方是谁（`from`）。
 - **链路追踪（OpenTelemetry）。** 配置里写上 `otel.endpoint`（OTLP gRPC 采集端，比如 Tempo 的 4317 端口），每个 RPC 就自动有一个服务端 span，本服务调用别人时有一个客户端 span，W3C `traceparent` 随 TTHeader 传给被调方，所以 Grafana 里能看到整条调用链的瀑布图。这时日志里的 `trace_id` **就是** span 的 trace id，Loki 和 Tempo 用同一个 id 互跳。只带 `trace_id` 不带 `traceparent` 的老调用方也能续上同一条 trace。`endpoint` 留空（通常是 `"${OTEL_EXPORTER_OTLP_ENDPOINT}"` 没有设置）时一切照旧：不记录 span，`trace_id` 还是原来的生成和传递方式。服务退出时会把没发完的 span 发出去。
@@ -87,7 +87,7 @@ err = hertzx.Run(h, cfg.Config)    // 提供服务，然后优雅退出
 - **每个请求一条记录** `http`，带 `method`、`path`、`status`、`latency`、`client`；5xx 是错误，4xx 是警告。handler 里用 `zlog.Ctx(ctx)` 打的日志带着同一个 `trace_id`、`method` 和 `path`。
 - **从 HTTP 请求到最后一个 RPC 服务是同一个 `trace_id`。** 开着链路追踪时，每个请求是一个服务端 span（名字是 `GET /user/:id` 这样的方法加路由），请求头里的 W3C `traceparent` 让它接在调用方的 span 下面；只有 `X-Trace-Id` 且是 32 位十六进制时，它就是这条 trace 的 id。关着时，`X-Trace-Id` 看起来像一个 id（8 到 64 位的字母、数字、`-`、`_`；其他内容不会进入日志）就沿用它，否则新生成一个。无论哪种情况，最终的 `trace_id` 都会写进响应头，并按 `kitexx` 的方式放进 context，所以用 `kitexx.ClientOptions` 创建的客户端会把它继续传下去（开着时还带着 span 的父子关系）。
 - **handler 里的 panic** 是一条带堆栈的错误记录，并返回 500。
-- **和 RPC 服务一样的退出顺序**：从 Nacos 注销，继续服务 `shutdown.deregister_wait`，关闭监听，给处理中的请求 `shutdown.drain_timeout`，执行 `OnShutdown` 钩子。Hertz 自带的 `Spin` 会把这些事同时做，而且不管有没有开始监听都在启动 1 秒后注册，所以由 `Run` 取代它，并在端口真正可以连接之后通过 `nacosx` 注册（元数据里带 `protocol=http`）。
+- **和 RPC 服务一致的生命周期与退出顺序**：`hertzx.Run`（或 `hertzx.Serve(h, rt)`）在接流量前自动启动 `rt.OnStart` 组件与 Kafka 消费者，端口真正可连接后通过 `nacosx` 注册（元数据带 `protocol=http`）；退出时先从 Nacos 注销，继续服务 `shutdown.deregister_wait`，关闭监听，给在途请求 `shutdown.drain_timeout`（超时未排空会打 WARN 告警），最后按阶段执行 `OnShutdown` 钩子与 `nacosx.CloseShared`。
 - **端口被占用时是一句话**，说明是哪个端口、该改 `service.addr`；Hertz 自己遇到这种情况会 panic 并打出一大段 goroutine 堆栈。
 - Hertz 自身的日志走 zlog，带 `logger=hertz`。
 
@@ -271,8 +271,8 @@ GORM，GORM 改之前还会逐列再比一遍。字段没有显式 `type:` 直�
 **幂等请求**：接口规范要求资金和状态变更的请求带 `request_id`。IDL 里给 Req 加一个 `request_id` 字段，
 这个方法就自动是幂等的——`rt.Options()` 装的中间件会：
 
-- 第一次调用正常执行，结果按 `request_id` 保存 24 小时
-- 同一个 `request_id` 再来，直接返回保存的结果，handler 不再执行（日志 `replayed`）
+- 第一次调用在短租约续期保护下执行（进程崩溃约 1 分钟自愈），结果（指针、切片、map、标量或空返回）连同请求参数指纹按 `request_id`（上限 256 字节）保存 24 小时
+- 同一个 `request_id` 且参数一致再来，直接返回保存的结果，handler 不再执行（日志 `replayed`）；相同 `request_id` 但参数不同回业务码 1001
 - 第一次还在执行中又来一次：业务码 1002
 - `request_id` 留空：业务码 1003
 - handler 返回 error：丢掉这个 id，调用方可以重试；业务错误（`errcode.Err`，BizStatusError）也一样。Kitex 把业务错误经 RPCInfo 交给调用方、对外层中间件返回 nil，v0.73.1 以前它被当成成功、存下空结果，同一个 id 重试会拿到没有错误的空响应，handler 不执行
@@ -394,7 +394,7 @@ resp.AvatarUrl = pub.URL(row.AvatarKey)                                  // "htt
 **库里只存 key，不存 URL**（列名 `avatar_key`，不是 `avatar_url`）：URL 在写响应时按配置拼出来，换域名、换桶、加 CDN 不用动任何一行数据。
 响应里给 `<名>_url`（公开文件用 `URL`，私密文件用 `PresignGet`），写请求里传 `<名>_key`。上传不经过网关（请求体限 1 MiB）：`PresignPut` 给客户端一个直接 PUT 的链接。
 不存在返回 `s3x.ErrNotFound`。其他需求用 `rt.S3.Raw()` 拿 AWS SDK 客户端。
-每次调用是一个 span（otelaws）、一条 debug 日志和 `s3_requests_total{op, status}` / `s3_request_duration_seconds`。
+每次调用是一个客户端 span（`s3.<op>`）、一条 debug 日志和 `s3_requests_total{op, status}` / `s3_request_duration_seconds`；`Get` 在等待响应头和流式读取空闲时均受 `s3.timeout` 与 `ctx` 约束，`GetBytes` 约束整次下载，`List(ctx, "", limit)` 支持服务根前缀并自动翻页至 `limit`（默认 1000）。
 dev 的凭证是 SeaweedFS 的 admin 身份，放在 `app-datasources`（S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY）；正式环境给业务
 单独建一个只能访问这个桶的身份。
 
@@ -444,8 +444,8 @@ oauth2 是 client credentials 流程，token 缓存并在过期前刷新。hmac-
 deadline。`debug: true` 把每次请求响应连头和 body 打到日志，只在本机（APP_ENV local）生效；部署环境忽略并告警。
 `deny_private_hosts: true`（v0.80.0，默认关）在拨号时拒绝解析到回环、私网（含 100.64/10）、链路本地（含云元数据地址）、组播、
 未指定地址的连接（`httpx.ErrPrivateHost`，什么都没发出去）：请求地址来自数据的厂商（支付渠道在后台填的网关地址、场馆的 api_url）要打开，
-否则能改地址的人就能让本服务带着签名去请求集群里任何它够得着的东西。判断的是 DNS 解析后的地址，域名指向内网同样拒绝；走环境变量代理
-（HTTP_PROXY）的连接拨的是代理，不判断。
+否则能改地址的人就能让本服务带着签名去请求集群里任何它够得着的东西。判断的是 DNS 解析后的地址，域名指向内网同样拒绝；开启后该 provider 自动禁用环境变量代理
+（`HTTP_PROXY` / `HTTPS_PROXY`），直接解析并校验目标主机。`max_response_bytes` 默认限制缓冲响应体 10 MiB（负数不限，超限返回 `httpx.ErrResponseTooLarge`）；非 `GET`/`HEAD` 请求不跟随重定向，`GET`/`HEAD` 在跨主机或 `https -> http` 时自动剥离凭据与静态头，`auth:` 只对 provider 自身的 `scheme + host` 签名，默认关闭 CookieJar，裸用 `R()` 时可调 `c.Redact(err)` 对错误中的 URL 查询参数与登记密钥打码。
 
 每次调用都带 trace（client span `GET odds-feed /v1/odds`，请求头里有 W3C traceparent），写一条带 trace_id 的日志
 （provider、方法、不含查询串的路径、状态码、耗时、第几次尝试；绝不记头和 body；错误文本里 URL 查询参数的值一律打成 `***`，因为厂商的 key 常放在那里，返回给调用方的错误也已打码；厂商要求放在 URL 其他位置的密钥用 `c.Secret(token)` 登记一次，日志、错误、span 里的 URL 一并打码），并计数
@@ -508,7 +508,7 @@ webhookx.Handle(rt, h, "payment-x", "/callbacks/payment-x/paid", callbacks.OnPai
 是监听按可信代理规则算出的来源地址，和 `allow_cidrs` 判的同一个值，给「允许的来源是后台数据而不是配置」的厂商核白名单用，v0.80.0；fn 判断不了（它依据的数据此刻读不到）时返回 `webhookx.ErrUnavailable`
 （原样或用 `%w` 包一层）：回 503 让厂商重试，计入 `verify_unavailable` 而不是 `bad_signature`，请求不留档、不进 handler，v0.82.0；
 fn 的其它错误仍是表示「不是这家厂商」的 401）、原始请求复制到 Kafka 留档主题
-（留档失败回 500 让厂商重试，没留住的绝不处理）、事件 id 查 Redis（重复投递直接应答、不跑 handler）、然后是 handler：
+（`Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie` 自动脱敏；留档失败回 500 让厂商重试，没留住的绝不处理）、事件 id（保留完整 64 位整数 JSON id）用短租约两段式去重（处理途中的并发重投回 503 让对方稍后重试，已完成则直接应答不跑 handler）、然后是 handler：
 返回 nil 就按路由的应答回（默认 200 "ok"，可 `WithReply`），返回 error 或 panic 回 500 并忘掉这个事件 id，厂商重试时会再跑。
 每个回调一条带 provider 和 event_id 的日志，指标 `callbacks_received_total{provider, http_route, result}`——路由注册时各个 result 的
 序列就以 0 存在（v0.82.0），按 `increase(...{result="bad_signature"})` 告警时第一次被拒也看得到。
@@ -603,7 +603,7 @@ local 和 dev 开，生产关。
 
 IDL 侧是 `common.Money {string amount, string currency}`（项目的 `idl/common/common.thrift`）：`m, err := moneyx.Of(req.Stake)` 转进来并拒绝超出货币小数位的输入；`a, c := m.Parts()` 回去。JSON 是 `{"amount":"12.34","currency":"USD"}`，字符串，JavaScript 不会碰到浮点。比例（赔率、费率、汇率）是 `common.Decimal`，字符串，Go 里是 `decimal.Decimal`。
 
-`Add`、`Sub`、`Cmp`、`Equal`（别用 `==`，decimal 的 `==` 比的是内部结构）精确且要求同货币。小数只在一处出现：`m.Mul(rate, mode)` 按指定 `Rounding` 舍入一次到货币小数位（`RoundHalfUp`、派彩用 `RoundDown`、手续费用 `RoundUp`、`RoundHalfEven`）；多步公式中间用 `m.Amount` 走小数，最后 `FromDecimal(d, 货币, mode)` 回来一次。`Split(n)`、`Allocate(70, 20, 10)` 分出加起来正好的几份。GORM 存两列：嵌入并加前缀 `Balance moneyx.Money \`gorm:"embedded;embeddedPrefix:balance_"\``，迁移里 `balance_amount DECIMAL(24,8)`、`balance_currency CHAR(3)`。`devkit lint`（`money-type`、`rate-type`、`no-float-money`）拒绝金额和比例字段的其他类型。
+`Add`、`Sub`、`Cmp`、`Equal`（别用 `==`，decimal 的 `==` 比的是内部结构）精确且要求同货币。小数只在一处出现：`m.Mul(rate, mode)` 按指定 `Rounding` 舍入一次到货币小数位（`RoundHalfUp`、派彩用 `RoundDown`、手续费用 `RoundUp`、`RoundHalfEven`）；多步公式中间用 `m.Amount` 走小数，最后 `FromDecimal(d, 货币, mode)` 回来一次。`Split(n)`、`Allocate(70, 20, 10)` 分出加起来正好的几份（尾差仅在正权重份额间按最大余数法分配；零值 `Money{}` 与 JSON `null` 可无损反序列化；币种须匹配 `^[A-Z0-9]{3,8}$`，整数部分限 16 位以契合 `DECIMAL(24,8)`，存 `USDT` 等 4–8 位币种时把 GORM 默认的 `CHAR(3)` 覆盖为 `VARCHAR(8)`）。GORM 存两列：嵌入并加前缀 `Balance moneyx.Money \`gorm:"embedded;embeddedPrefix:balance_"\``，迁移里 `balance_amount DECIMAL(24,8)`、`balance_currency CHAR(3)`。`devkit lint`（`money-type`、`rate-type`、`no-float-money`）拒绝金额和比例字段的其他类型。
 
 ### 版本号
 
@@ -660,9 +660,8 @@ log / enforce（拒绝，1007）；没写时取环境变量 `SERVICE_IDENTITY`�
 
 网关只校验、不按请求调 ser-auth：`authx.NewVerifier(rt.Config.Auth, rt.Redis)` 本地验签名和声明，再读一次 Redis
 （会话是否还活着、令牌是否被拉黑）；`hertzx.RequireLogin(h, verifier, openAPI, publicPaths...)` 把它装到所有接口上，除了 IDL 里标了
-`// @public` 的（apidoc 不给它们加安全要求）和框架自己的路径（/ping、/docs、/openapi.*）。没带令牌回 HTTP 401
-`{code: 1004}`，会话已失效回 `{code: 1005}`，并在 `data.reason` 里说明为什么：`replaced`（被同一账号的新登录顶掉）、`logout`、
-`refresh_replayed`（库自己写的三种），或 `RevokeAll` 传入的词；前端按它给出「此账号已在其他位置登录」「账号已停用」这类准确提示，而不是一句笼统的「请重新登录」。身份随上下文走：网关 handler 和它调用的每个 RPC 服务里 `kitexx.UID(ctx)`（登录校验已经跑过的地方用 `kitexx.MustUID(ctx)`；`kitexx.Realm(ctx)` 取领域）
+`// @public` 的（apidoc 不给它们加安全要求）和框架自己的路径（/ping、/docs、/openapi.*）。没带令牌或令牌过期无效回 HTTP 401
+`{code: 1004}`，会话已失效回 `{code: 1005}` 并在 `data.reason` 里说明原因（`replaced`、`logout`、`refresh_replayed` 或 `RevokeAll` 传入的词），会话存储（Redis）异常时记 ERROR 并回 HTTP 503 `{code: 5001}`，避免短暂抖动导致客户端丢弃令牌全员掉线。身份随上下文走：网关 handler 和它调用的每个 RPC 服务里 `kitexx.UID(ctx)`（登录校验已经跑过的地方用 `kitexx.MustUID(ctx)`；`kitexx.Realm(ctx)` 取领域）
 都能拿到，`uid` 永远不再是请求字段。授权（能做什么）不在这里。
 
 ### 后台操作审计 `hertzx.Audit`

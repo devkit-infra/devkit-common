@@ -12,7 +12,7 @@ go get github.com/sezznaw/devkit-common@latest
 | Package   | Purpose |
 |-----------|---------|
 | `zlog`    | Company logger on zap: typed fields checked by the compiler, a console format for people (colors, clickable `file:line`) and JSON for log collectors, request-scoped loggers with a `trace_id`; see below |
-| `config`  | Load `conf/<APP_ENV>.yaml` with `${VAR}` expansion (`${VAR:-default}` when unset); `Dir`/`LoadDefault` find the conf directory; `Duration` for `3s`-style values |
+| `config`  | Load `conf/<APP_ENV>.yaml` with YAML-aware `${VAR}`, `${VAR:-default}` and `${VAR:?message}` scalar expansion; `Dir`/`LoadDefault` find the conf directory; `Duration` for `3s`-style values |
 | `kitexx`  | the Runtime of a service: what the configuration enables opened before it registers (`rt.DB`, `rt.Redis`, `rt.Kafka`, `rt.Centrifugo`, `rt.S3`, `rt.Delay`, `rt.ID`, `rt.Report`, `rt.Provider(name)`), Kitex server/client options (Nacos registration and discovery, tracing, metrics, request log, validation, idempotency, `limits:`), graceful stop, `--job`, `--verify`, `--dlq`; see below |
 | `hertzx`  | the same for API (HTTP) services on Hertz: one configuration with `kitexx`, request log with a `trace_id` that travels on to the RPC services, recovery, CORS, the guard (`guard:` body size, deadline, rate limits), the client's device and IP (`client:`, `X-Device-Type`), `RequireLogin` / `RequirePermission` / `Audit` from the IDL's annotations, `Bind` validation, `OK` / `Fail` / `FailCode` adding the `{code, msg, data}` envelope, `/docs`; see below |
 | `devroute` | taking a dev service over from a developer's machine: `X-Dev-Tag` travels as the `DEV_TAG` metainfo value, the balancer sends tagged requests to the same-tag takeover instance (Nacos group `DEV_TAKEOVER`), tagged requests get the debug timeout; on in `APP_ENV=dev` only. `devkit takeover` is the tool; see below |
@@ -51,12 +51,15 @@ kitexx.Run(svr, cfg.Config)
 
 ### What `kitexx` gives a service
 
-- **Graceful stop.** On SIGINT/SIGTERM/SIGHUP the service leaves Nacos, keeps
-  serving for `shutdown.deregister_wait` (default 3s) so callers can refresh
-  their instance lists, closes the listener, gives in-flight requests up to
-  `shutdown.drain_timeout` (default 15s), then runs the `OnShutdown` hooks in
-  reverse order. Keep the two values together below the platform's kill
-  timeout (Kubernetes: 30s by default).
+- **Graceful stop.** On SIGINT/SIGTERM (and SIGHUP unless ignored) the service
+  leaves Nacos, keeps serving for `shutdown.deregister_wait` (default 3s) so
+  callers can refresh their instance lists, closes the listener, gives
+  in-flight requests up to `shutdown.drain_timeout` (default 15s), and runs
+  teardown in stages (ingress listeners → background workers such as Kafka
+  consumers, delayed tasks and outbox relay → service `OnShutdown` hooks →
+  framework infrastructure and tracing flush) with per-hook and total timeout
+  budgets. Keep `deregister_wait + drain_timeout` plus teardown room below the
+  platform's kill timeout (`terminationGracePeriodSeconds`, 30s by default).
 - **One log format.** Kitex's internal logs go through zlog like yours
   (`logger=kitex`, with the line of Kitex that logged as `caller`), and a
   handler panic is one record with the stack in a `stack` field, so JSON log
@@ -143,12 +146,13 @@ err = hertzx.Run(h, cfg.Config)    // serve, then stop gracefully
   client made with `kitexx.ClientOptions` passes it on (with the parent-child
   relation of the spans when tracing is on).
 - **A panic in a handler** is one error record with the stack, and a 500.
-- **The same stop as an RPC service**: leave Nacos, keep serving for
-  `shutdown.deregister_wait`, close the listener, give requests in progress
-  `shutdown.drain_timeout`, run the `OnShutdown` hooks. Hertz's own `Spin` does
-  these at the same time and registers a second after the start whether or not
-  it listens, which is why `Run` replaces it and registers through `nacosx`
-  (with `protocol=http` in the metadata) once the port really accepts.
+- **The same lifecycle and stop as an RPC service**: `hertzx.Run` (or
+  `hertzx.Serve(h, rt)`) starts `rt.OnStart` components and Kafka consumers
+  before taking traffic, registers through `nacosx` (with `protocol=http`) once
+  the port accepts connections, and on stop leaves Nacos, keeps serving for
+  `shutdown.deregister_wait`, closes the listener, gives requests in progress
+  `shutdown.drain_timeout` (warning if requests outlive the drain deadline),
+  and runs staged shutdown hooks and `nacosx.CloseShared`.
 - **A port that is taken is a sentence**, naming the port and `service.addr`;
   Hertz itself panics with a goroutine dump.
 - Hertz's own records go through zlog, `logger=hertz`.
@@ -437,9 +441,12 @@ requests to carry a `request_id`. Give the Req struct in the IDL a
 `request_id` field and the method is idempotent, by the middleware
 `rt.Options()` installs:
 
-- the first call runs and its result is kept under the id for 24 hours
-- the same id again gets the kept result back, the handler does not run
-  (log record `replayed`)
+- the first call runs under a short renewed lease (self-healing in ~1 minute
+  if the process crashes) and its result (pointer, slice, map, scalar, or void)
+  is kept for 24 hours alongside a fingerprint of the request parameters (`request_id` max 256 bytes)
+- the same id and parameters again get the kept result back without re-running
+  the handler (log record `replayed`); reusing the same id with different
+  parameters is refused with business code 1001
 - the same id while the first call is still running: business code 1002
 - an empty `request_id`: 1003
 - an error from the handler drops the id, so the caller can retry; a
@@ -605,8 +612,11 @@ row. A response carries `<name>_url` (`URL` for a public file, `PresignGet`
 for a private one), a write request carries `<name>_key`. Uploads never go
 through a gateway (its body limit is 1 MiB): `PresignPut` gives the client
 a link to PUT to. A missing object is `s3x.ErrNotFound`. `rt.S3.Raw()` is
-the AWS SDK client for the rest. Every call is a span (otelaws), a debug record and
-`s3_requests_total{op, status}` / `s3_request_duration_seconds`. The dev
+the AWS SDK client for the rest. Every call is a client span (`s3.<op>`), a debug record and
+`s3_requests_total{op, status}` / `s3_request_duration_seconds`. `Get` bounds
+both response headers and per-read idle time by `s3.timeout` and `ctx`,
+`GetBytes` bounds the whole download, and `List(ctx, "", limit)` lists from the
+service's root prefix and paginates automatically up to `limit` (default 1000). The dev
 credentials are the SeaweedFS admin identity in `app-datasources`
 (S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY); production gets an identity of
 its own with access to that bucket only.
@@ -672,7 +682,15 @@ request URL comes from data (a payment channel's gateway address entered in
 the back office, a venue's api_url): otherwise whoever can edit that address
 can make the service call, signed, anything it can reach. The address judged
 is the one DNS resolved, so a name pointing into the cluster is refused too;
-a proxy from the environment (HTTP_PROXY) is dialled instead and not judged.
+when `deny_private_hosts` is on, environment proxies (`HTTP_PROXY` /
+`HTTPS_PROXY`) are disabled for that provider so the target host itself is
+always resolved and checked. `max_response_bytes` caps buffered responses at
+10 MiB by default (`< 0` disables the cap, `httpx.ErrResponseTooLarge` when
+exceeded); non-`GET`/`HEAD` requests do not follow redirects, `GET`/`HEAD`
+strip credentials and static headers on cross-host or `https -> http` hops,
+`auth:` signs only the provider's own `scheme + host`, cookie jars are disabled
+by default, and `c.Redact(err)` masks query parameters and registered secrets
+on raw `R()` errors.
 
 The worst case of one call is (retries + 1) attempts of up to `timeout`
 each plus the waits between them, about 16s with the defaults; a handler
@@ -773,10 +791,12 @@ answered 503, which the provider retries, counted as `verify_unavailable`
 instead of `bad_signature`, and the request is neither archived nor
 handled, v0.82.0; every other error of fn stays the 401 that says "not the
 provider"), the raw request copied
-to the Kafka archive topic (a failure there
+to the Kafka archive topic (`Authorization`, `Proxy-Authorization`, `Cookie`
+and `Set-Cookie` redacted; a failure there
 is a 500: the provider retries, we never handle what we could not keep),
-the event id checked in Redis (a redelivery is acknowledged without running
-the handler), then the handler: nil answers the route's reply (200 "ok"
+the event id (64-bit integer JSON IDs preserved verbatim) claimed in Redis via
+a short renewed two-phase lease (a concurrent redelivery while in flight gets
+503 to retry later; a completed id is acknowledged without running the handler), then the handler: nil answers the route's reply (200 "ok"
 unless `WithReply`), an error or a panic answers 500 and forgets the event
 id, so the provider's retry runs the handler again. One log record per
 callback with provider and event_id, and
@@ -937,7 +957,7 @@ Money is a decimal amount in the currency's major unit plus the ISO 4217 code: `
 
 The IDL side is `common.Money {string amount, string currency}` (the project's `idl/common/common.thrift`): `m, err := moneyx.Of(req.Stake)` converts a generated struct in and rejects more decimals than the currency has; `a, c := m.Parts()` goes out. JSON is `{"amount":"12.34","currency":"USD"}`, a string so JavaScript never sees a float. Rates (odds, fees, FX) are `common.Decimal`, a string, and `decimal.Decimal` in Go.
 
-`Add`, `Sub`, `Cmp`, `Equal` (never `==`: the decimal's `==` compares internals) are exact and demand the same currency. A fraction appears in one place only: `m.Mul(rate, mode)` rounds once to the currency's scale with an explicit `Rounding` (`RoundHalfUp`, `RoundDown` for payouts, `RoundUp` for fees, `RoundHalfEven`); a multi-step formula keeps decimals in between via `m.Amount` and comes back through `FromDecimal(d, currency, mode)` once. `Split(n)` and `Allocate(70, 20, 10)` give parts that add up exactly. GORM stores a Money as two columns: embed it with a prefix, `Balance moneyx.Money \`gorm:"embedded;embeddedPrefix:balance_"\``, with `balance_amount DECIMAL(24,8)` and `balance_currency CHAR(3)` in the migration. `devkit lint` (rules `money-type`, `rate-type`, `no-float-money`) refuses other types for fields named like money or rates.
+`Add`, `Sub`, `Cmp`, `Equal` (never `==`: the decimal's `==` compares internals) are exact and demand the same currency. A fraction appears in one place only: `m.Mul(rate, mode)` rounds once to the currency's scale with an explicit `Rounding` (`RoundHalfUp`, `RoundDown` for payouts, `RoundUp` for fees, `RoundHalfEven`); a multi-step formula keeps decimals in between via `m.Amount` and comes back through `FromDecimal(d, currency, mode)` once. `Split(n)` and `Allocate(70, 20, 10)` give parts that add up exactly (remainder units go only to positive weights by largest remainder; zero-value `Money{}` and JSON `null` unmarshal cleanly; currencies match `^[A-Z0-9]{3,8}$` and integer digits are bounded to 16 to fit `DECIMAL(24,8)` — override the default `CHAR(3)` GORM tag to `VARCHAR(8)` when storing 4–8 character codes like `USDT`). GORM stores a Money as two columns: embed it with a prefix, `Balance moneyx.Money \`gorm:"embedded;embeddedPrefix:balance_"\``, with `balance_amount DECIMAL(24,8)` and `balance_currency CHAR(3)` in the migration. `devkit lint` (rules `money-type`, `rate-type`, `no-float-money`) refuses other types for fields named like money or rates.
 
 ### Version
 
@@ -1042,12 +1062,10 @@ claims locally and reads Redis once (session alive, token not blacklisted);
 `hertzx.RequireLogin(h, verifier, openAPI, publicPaths...)` installs that on every endpoint
 except the ones the IDL marks `// @public` (apidoc leaves those without a
 security requirement) and the framework's paths (/ping, /docs, /openapi.*).
-A request without a token is HTTP 401 `{code: 1004}`, a revoked session
-`{code: 1005}` with `data.reason` saying why: `replaced` (a newer login of
-the same principal), `logout`, `refresh_replayed` (the library's own three)
-or the word passed to `RevokeAll`, so the front end can tell the user
-"logged in elsewhere" or "account disabled" rather than a generic "please
-log in again". The identity travels with the context: `kitexx.UID(ctx)` (or `kitexx.MustUID(ctx)` where the login check already ran, and `kitexx.Realm(ctx)`) in
+A request without a token or with an expired/invalid token is HTTP 401 `{code: 1004}`, a revoked session
+`{code: 1005}` with `data.reason` saying why (`replaced`, `logout`, `refresh_replayed`,
+or the word passed to `RevokeAll`), and a session-store (Redis) failure is HTTP
+503 `{code: 5001}` with an ERROR log so transient outages do not wipe client tokens. The identity travels with the context: `kitexx.UID(ctx)` (or `kitexx.MustUID(ctx)` where the login check already ran, and `kitexx.Realm(ctx)`) in
 the gateway handler and in every RPC service it calls, so `uid` is never a
 request field. Authorization (what a principal may do) is not here.
 
