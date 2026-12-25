@@ -143,48 +143,67 @@ func Audit(h *server.Hertz, spec []byte, sink AuditSink) {
 		zlog.Warn("Audit: the IDL has nothing to audit (no @audit and no non-view permission point)")
 	}
 	h.Use(func(ctx context.Context, c *app.RequestContext) {
-		op, ok := ops[string(c.Method())+" "+string(c.Path())]
+		op, ok := ops[string(c.Method())+" "+openapiPath(c)]
 		if !ok {
 			c.Next(ctx)
 			return
 		}
 		start := time.Now()
 		request := Redact(c.Request.Body())
+		finished := false
+		defer func() {
+			var panicked any
+			if !finished {
+				panicked = recover()
+			}
+			status := c.Response.StatusCode()
+			if !finished {
+				status = 500
+			}
+			e := AuditEntry{
+				Time:       start,
+				Realm:      string(kitexx.Realm(ctx)),
+				Action:     op.title,
+				Method:     string(c.Method()),
+				Path:       string(c.Path()),
+				Permission: op.permission,
+				Request:    request,
+				Response:   AuditSensitiveResponse,
+				Status:     status,
+				Code:       -1,
+				TraceID:    otelx.TraceID(ctx),
+				ClientIP:   c.ClientIP(),
+				UserAgent:  cutUTF8(string(c.UserAgent()), auditUALimit, ""),
+				DeviceID:   kitexx.DeviceID(ctx),
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+			if !finished {
+				e.Response = ""
+			} else if !op.sensitive {
+				e.Response = Redact(c.Response.Body())
+			}
+			if uid, logged := kitexx.UID(ctx); logged {
+				e.UID = uid
+			}
+			if e.TraceID == "" {
+				e.TraceID = string(c.Response.Header.Peek(TraceHeader))
+			}
+			if finished {
+				var env struct {
+					Code *int32 `json:"code"`
+					Msg  string `json:"msg"`
+				}
+				if json.Unmarshal(c.Response.Body(), &env) == nil && env.Code != nil {
+					e.Code, e.Msg = *env.Code, env.Msg
+				}
+			}
+			sink(ctx, e)
+			if !finished {
+				panic(panicked)
+			}
+		}()
 		c.Next(ctx)
-		e := AuditEntry{
-			Time:       start,
-			Realm:      string(kitexx.Realm(ctx)),
-			Action:     op.title,
-			Method:     string(c.Method()),
-			Path:       string(c.Path()),
-			Permission: op.permission,
-			Request:    request,
-			Response:   AuditSensitiveResponse,
-			Status:     c.Response.StatusCode(),
-			Code:       -1,
-			TraceID:    otelx.TraceID(ctx),
-			ClientIP:   c.ClientIP(),
-			UserAgent:  cutUTF8(string(c.UserAgent()), auditUALimit, ""),
-			DeviceID:   kitexx.DeviceID(ctx),
-			DurationMS: time.Since(start).Milliseconds(),
-		}
-		if !op.sensitive {
-			e.Response = Redact(c.Response.Body())
-		}
-		if uid, logged := kitexx.UID(ctx); logged {
-			e.UID = uid
-		}
-		if e.TraceID == "" {
-			e.TraceID = string(c.Response.Header.Peek(TraceHeader))
-		}
-		var env struct {
-			Code *int32 `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		if json.Unmarshal(c.Response.Body(), &env) == nil && env.Code != nil {
-			e.Code, e.Msg = *env.Code, env.Msg
-		}
-		sink(ctx, e)
+		finished = true
 	})
 }
 

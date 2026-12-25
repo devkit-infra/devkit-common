@@ -23,8 +23,17 @@ func Metrics() app.HandlerFunc {
 		if route == "" {
 			route = "unmatched"
 		}
-		method := string(c.Method())
+		method := normalizeHTTPMethod(string(c.Method()))
 		metricsx.HTTPServerRequests.WithLabelValues(method, route, strconv.Itoa(c.Response.StatusCode())).Inc()
 		metricsx.HTTPServerDuration.WithLabelValues(method, route).Observe(time.Since(start).Seconds())
+	}
+}
+
+func normalizeHTTPMethod(m string) string {
+	switch m {
+	case "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS":
+		return m
+	default:
+		return "other"
 	}
 }

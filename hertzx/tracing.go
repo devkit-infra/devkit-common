@@ -25,10 +25,10 @@ func Tracing() app.HandlerFunc {
 		if !trace.SpanContextFromContext(ctx).IsValid() {
 			ctx, _ = otelx.WithRemoteTraceID(ctx, string(c.GetHeader(TraceHeader)))
 		}
-		method, path := string(c.Method()), string(c.Path())
+		method, path := normalizeHTTPMethod(string(c.Method())), string(c.Path())
 		route := c.FullPath()
 		if route == "" {
-			route = path
+			route = "unmatched"
 		}
 		ctx, span := otelx.Tracer().Start(ctx, method+" "+route,
 			trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(

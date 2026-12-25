@@ -3,9 +3,11 @@ package hertzx
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -50,6 +52,12 @@ func Guard(h *server.Hertz, cfg kitexx.GuardConfig, rdb *redis.Client, service s
 	return g.handle
 }
 
+const (
+	localLimiterMaxKeys = 10000
+	guardRedisTimeout   = 150 * time.Millisecond
+	guardRedisCooldown  = 5 * time.Second
+)
+
 type guard struct {
 	// debug replaces the request timeout of a tagged request; 0 = never.
 	debug   time.Duration
@@ -62,8 +70,12 @@ type guard struct {
 	routes map[string]kitexx.Rate // "METHOD /path" -> @limit
 	bodies map[string]int         // "METHOD /path" -> @maxbody, bytes
 
+	redisSkipUntil atomic.Int64 // unix nano until which a failing Redis is skipped
+	redisProbing   atomic.Bool  // bounds raw-client timeout wrapper to one goroutine
+
 	mu    sync.Mutex
 	local map[string]*window
+	prev  map[string]*window
 }
 
 type window struct {
@@ -73,24 +85,26 @@ type window struct {
 
 func (g *guard) handle(ctx context.Context, c *app.RequestContext) {
 	g.once.Do(func() { g.routes, g.bodies = RouteLimits(Spec(g.h)), RouteMaxBodies(Spec(g.h)) })
-	path := string(c.Path())
-	if !isFrameworkPath(path) {
-		ip := c.ClientIP()
+	rawPath := string(c.Path())
+	routePath := openapiPath(c)
+	routeKey := string(c.Method()) + " " + routePath
+	if !isFrameworkPath(rawPath) {
+		ipKey := rateLimitAddr(c.ClientIP())
 		if r := g.cfg.PerIP(); !r.Off() {
-			if retry := g.over(ctx, "ip:"+ip, r); retry > 0 {
+			if retry := g.over(ctx, "ip:"+ipKey, r); retry > 0 {
 				g.reject(ctx, c, "service", retry)
 				return
 			}
 		}
-		if r, ok := g.routes[string(c.Method())+" "+path]; ok && !r.Off() {
-			if retry := g.over(ctx, "route:"+path+":"+ip, r); retry > 0 {
+		if r, ok := g.routes[routeKey]; ok && !r.Off() {
+			if retry := g.over(ctx, "route:"+routePath+":"+ipKey, r); retry > 0 {
 				g.reject(ctx, c, "route", retry)
 				return
 			}
 		}
 	}
 	// after the counting: an oversized body costs the reading, so it uses up the client's rate like any request
-	limit, ok := g.bodies[string(c.Method())+" "+path]
+	limit, ok := g.bodies[routeKey]
 	if !ok {
 		limit = g.cfg.MaxBody()
 	}
@@ -125,36 +139,58 @@ func (g *guard) reject(ctx context.Context, c *app.RequestContext, scope string,
 	c.AbortWithStatusJSON(429, map[string]any{"code": kitexx.CodeTooManyRequests, "msg": "请求太频繁，请稍后再试"})
 }
 
+// rateLimitAddr normalizes an IP for rate-limit accounting: IPv4 addresses are
+// counted individually, while IPv6 addresses are grouped by /64 prefix so one
+// host allocation cannot supply unbounded distinct buckets.
+func rateLimitAddr(raw string) string {
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return raw
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		if p, err := addr.Prefix(64); err == nil {
+			return p.Masked().Addr().String() + "/64"
+		}
+	}
+	return addr.String()
+}
+
 // over counts one request against the key's window; the time until the
 // window ends when the count is over the limit, 0 when within it.
 func (g *guard) over(ctx context.Context, key string, r kitexx.Rate) time.Duration {
 	now := time.Now()
 	start := now.Truncate(r.Window)
 	left := start.Add(r.Window).Sub(now)
-	if g.rdb != nil {
+	if g.rdb != nil && now.UnixNano() >= g.redisSkipUntil.Load() {
 		rk := "rl:" + g.service + ":" + key + ":" + strconv.FormatInt(start.Unix(), 10)
-		pipe := g.rdb.Pipeline()
-		incr := pipe.Incr(ctx, rk)
-		pipe.PExpire(ctx, rk, r.Window+time.Second)
-		if _, err := pipe.Exec(ctx); err == nil {
-			if int(incr.Val()) > r.N {
+		count, err := g.redisCount(ctx, rk, r.Window)
+		if err == nil {
+			if int(count) > r.N {
 				return left
 			}
 			return 0
-		} else {
-			zlog.Ctx(ctx).Warn("rate limit counter unavailable; counting locally", zlog.Err(err))
 		}
+		g.redisSkipUntil.Store(now.Add(guardRedisCooldown).UnixNano())
+		zlog.Ctx(ctx).Warn("rate limit counter unavailable; counting locally", zlog.Err(err))
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.local == nil {
+		g.local = make(map[string]*window)
+	}
 	w := g.local[key]
+	if w == nil && g.prev != nil {
+		if pw := g.prev[key]; pw != nil && pw.start.Equal(start) {
+			w = pw
+			delete(g.prev, key)
+			g.local[key] = w
+		}
+	}
 	if w == nil || !w.start.Equal(start) {
-		if len(g.local) > 10000 {
-			for k, v := range g.local {
-				if now.Sub(v.start) > time.Hour {
-					delete(g.local, k)
-				}
-			}
+		if len(g.local) >= localLimiterMaxKeys {
+			g.prev = g.local
+			g.local = make(map[string]*window, 1024)
 		}
 		w = &window{start: start}
 		g.local[key] = w
@@ -164,6 +200,40 @@ func (g *guard) over(ctx context.Context, key string, r kitexx.Rate) time.Durati
 		return left
 	}
 	return 0
+}
+
+func (g *guard) redisCount(ctx context.Context, rk string, window time.Duration) (int64, error) {
+	rctx, cancel := context.WithTimeout(ctx, guardRedisTimeout)
+	defer cancel()
+	if g.rdb.Options().ContextTimeoutEnabled {
+		pipe := g.rdb.Pipeline()
+		incr := pipe.Incr(rctx, rk)
+		pipe.PExpire(rctx, rk, window+time.Second)
+		_, err := pipe.Exec(rctx)
+		return incr.Val(), err
+	}
+	if !g.redisProbing.CompareAndSwap(false, true) {
+		return 0, context.DeadlineExceeded
+	}
+	type result struct {
+		n   int64
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		defer g.redisProbing.Store(false)
+		pipe := g.rdb.Pipeline()
+		incr := pipe.Incr(rctx, rk)
+		pipe.PExpire(rctx, rk, window+time.Second)
+		_, err := pipe.Exec(rctx)
+		ch <- result{n: incr.Val(), err: err}
+	}()
+	select {
+	case out := <-ch:
+		return out.n, out.err
+	case <-rctx.Done():
+		return 0, rctx.Err()
+	}
 }
 
 // RouteMaxBodies reads the x-max-body of every operation of the OpenAPI

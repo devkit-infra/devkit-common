@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
@@ -40,10 +41,11 @@ var scalarBundle []byte
 // TestScalarNestedTags says whether it is still there to cut.
 const scalarGroupHeading = "(t.children??[]).some(e=>e.type===`tag`)&&!i.get(e)&&(t.isGroup=!0);"
 
-// scalarJS is the bundle the page loads, scalarVersion the query string that
-// makes a browser or CDN holding yesterday's copy (the route is cacheable
-// for a day) fetch it again when it changes.
-var scalarJS, scalarVersion = patchScalar(scalarBundle)
+// scalarOnce prepares the patched Scalar bundle and its content hash on first
+// use so processes that never serve /docs pay nothing at package init.
+var scalarOnce = sync.OnceValues(func() ([]byte, string) {
+	return patchScalar(scalarBundle)
+})
 
 // patchScalar cuts scalarGroupHeading when the bundle has it exactly once
 // (anything else is a bundle this code does not know: served untouched, the
@@ -90,7 +92,13 @@ func ServeDocs(h *server.Hertz, cfg kitexx.Config, spec []byte) {
 	if title == "" {
 		title = cfg.Service.Name
 	}
-	page := []byte(strings.NewReplacer("{{title}}", title+" · API 文档", "{{device}}", device, "{{scalar}}", scalarVersion).Replace(docsPage))
+	scalarJS, scalarVersion := scalarOnce()
+	page := []byte(strings.NewReplacer(
+		"{{title}}", title+" · API 文档",
+		"{{device}}", device,
+		"{{scalar}}", scalarVersion,
+		"{{token_key}}", docsTokenStorageKey(cfg.Service.Name),
+	).Replace(docsPage))
 	h.GET("/openapi.yaml", func(_ context.Context, c *app.RequestContext) {
 		c.Data(200, "application/yaml; charset=utf-8", spec)
 	})
@@ -134,7 +142,7 @@ const docsPage = `<!doctype html>
       // 之后每个没有 Authorization 的请求自动加上。token 只存在这个浏览器的 localStorage 里。
       // 网关要求 X-Device-Type 时（DEVICE 非空），没填的请求自动带配置里的第一个值。
       (function () {
-        var KEY = 'sportsbook_docs_access_token';
+        var KEY = '{{token_key}}';
         var DEVICE = '{{device}}';
         var orig = window.fetch.bind(window);
         function remember(resp) {
@@ -165,6 +173,22 @@ const docsPage = `<!doctype html>
   </body>
 </html>
 `
+
+func docsTokenStorageKey(service string) string {
+	s := strings.TrimSpace(strings.ToLower(service))
+	if s == "" {
+		return "devkit_docs_access_token"
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String() + "_docs_access_token"
+}
 
 func yamlToJSON(spec []byte) ([]byte, error) {
 	var v any

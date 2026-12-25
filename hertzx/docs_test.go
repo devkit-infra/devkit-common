@@ -82,6 +82,7 @@ func TestYAMLToJSONIntKeys(t *testing.T) {
 // navigation builder sets isGroup on a tag whose children are tags), update
 // scalarGroupHeading, and check /docs of a gateway with groups in a browser.
 func TestScalarNestedTags(t *testing.T) {
+	scalarJS, scalarVersion := scalarOnce()
 	if n := bytes.Count(scalarBundle, []byte(scalarGroupHeading)); n != 1 {
 		t.Fatalf("the embedded Scalar bundle has scalarGroupHeading %d times, want 1: a domain with groups is a fixed heading again", n)
 	}

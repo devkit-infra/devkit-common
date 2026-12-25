@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"sync"
 	"syscall"
 	"time"
 
@@ -44,6 +45,8 @@ type Config = kitexx.Config
 // the caller sends one that looks like an id, always set on the response.
 const TraceHeader = "X-Trace-Id"
 
+var runtimes sync.Map // *server.Hertz -> *kitexx.Runtime
+
 // OnShutdown registers cleanup that runs once the server has stopped
 // completely; it is kitexx.OnShutdown.
 func OnShutdown(name string, fn func() error) { kitexx.OnShutdown(name, fn) }
@@ -67,7 +70,7 @@ func New(rt *kitexx.Runtime, opts ...hconfig.Option) (*server.Hertz, error) {
 			return nil, err
 		}
 	}
-	all := append([]hconfig.Option{
+	base := []hconfig.Option{
 		server.WithHostPorts(addr.String()),
 		server.WithExitWaitTime(kitexx.DrainTimeout(cfg)),
 		// guard.max_body_bytes: a bigger body is 413 before it is read.
@@ -75,8 +78,13 @@ func New(rt *kitexx.Runtime, opts ...hconfig.Option) (*server.Hertz, error) {
 		// Hertz prints the routes as debug records of its own; one per route
 		// at every start is noise next to the request log.
 		server.WithDisablePrintRoute(true),
-	}, opts...)
+	}
+	if d := cfg.Guard.ReadTimeout.Or(0); d > 0 {
+		base = append(base, server.WithReadTimeout(d))
+	}
+	all := append(base, opts...)
 	h := server.New(all...)
+	runtimes.Store(h, rt)
 	trusted, err := cfg.Client.Trusted()
 	if err != nil {
 		return nil, err
@@ -124,7 +132,7 @@ func New(rt *kitexx.Runtime, opts ...hconfig.Option) (*server.Hertz, error) {
 func CORS(cfg kitexx.CORSConfig) app.HandlerFunc {
 	return cors.New(cors.Config{
 		AllowOrigins: cfg.AllowedOrigins,
-		AllowMethods: []string{"POST", "GET", "OPTIONS"},
+		AllowMethods: []string{"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"},
 		// the client's device headers (Client middleware, v0.56.0) are custom headers: a browser
 		// front end sends them only when the preflight lists them (found on 2026-10-19: web-admin
 		// could not log in once it sent X-Device-Id)
@@ -135,25 +143,63 @@ func CORS(cfg kitexx.CORSConfig) app.HandlerFunc {
 	})
 }
 
-// Run serves until SIGINT, SIGTERM or SIGHUP and then stops in the order that
-// loses no request: leave Nacos, keep serving for shutdown.deregister_wait
-// while callers and gateways notice, close the listener, give requests in
-// progress up to shutdown.drain_timeout, run the OnShutdown hooks.
-//
-// Hertz's own Spin does these at the same time, and its registry registers a
-// second after the start whether or not the listener is up; so the service is
-// registered here, once it really listens.
+// Serve starts any registered Runtime starters and Kafka consumers (outside
+// takeover mode), serves HTTP until SIGINT, SIGTERM or (unless ignored) SIGHUP,
+// and shuts down in staged order.
+func Serve(h *server.Hertz, rt *kitexx.Runtime) error {
+	var cfg Config
+	if rt != nil {
+		cfg = rt.Config
+	}
+	stop := notifyStopSignals()
+	defer signal.Stop(stop)
+	return runWithRuntime(h, rt, cfg, stop)
+}
+
+// Run serves until SIGINT, SIGTERM or (unless ignored) SIGHUP and then stops in
+// the order that loses no request: leave Nacos, keep serving for
+// shutdown.deregister_wait while callers and gateways notice, close the
+// listener, give requests in progress up to shutdown.drain_timeout, run the
+// OnShutdown hooks. When h was created by New(rt), Run automatically uses rt so
+// takeover settings, OnStart components, and Kafka consumers run identically to
+// Serve(h, rt).
 func Run(h *server.Hertz, cfg Config) error {
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	stop := notifyStopSignals()
 	defer signal.Stop(stop)
 	return run(h, cfg, stop)
 }
 
+func notifyStopSignals() chan os.Signal {
+	stop := make(chan os.Signal, 1)
+	sigs := []os.Signal{syscall.SIGINT, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		sigs = append(sigs, syscall.SIGHUP)
+	}
+	signal.Notify(stop, sigs...)
+	return stop
+}
+
 func run(h *server.Hertz, cfg Config, stop <-chan os.Signal) error {
+	var rt *kitexx.Runtime
+	if v, ok := runtimes.Load(h); ok {
+		rt, _ = v.(*kitexx.Runtime)
+	}
+	return runWithRuntime(h, rt, cfg, stop)
+}
+
+func runWithRuntime(h *server.Hertz, rt *kitexx.Runtime, cfg Config, stop <-chan os.Signal) error {
 	defer zlog.Sync()
+	if rt != nil {
+		cfg = rt.Config
+		defer runtimes.Delete(h)
+	}
+	teardown := func() {
+		kitexx.RunShutdownHooks()
+		nacosx.CloseShared()
+	}
 	addr, err := kitexx.ListenAddr(cfg.Service.Addr)
 	if err != nil {
+		teardown()
 		return err
 	}
 	zlog.Info("server starting", zlog.Str("addr", addr.String()), zlog.Str("kind", "http"), zlog.Bool("registry", !cfg.RegistryDisabled))
@@ -162,10 +208,33 @@ func run(h *server.Hertz, cfg Config, stop <-chan os.Signal) error {
 	// calls must be there, at the IDL generation this release was built
 	// against, before it listens; until then the deployment's startupProbe
 	// fails and the old pods keep serving.
-	if err := kitexx.WaitIDLDeps(cfg); err != nil {
-		kitexx.RunShutdownHooks()
-		zlog.Error("server stopped with error", zlog.Err(err))
-		return err
+	gateCtx, gateCancel := context.WithCancel(context.Background())
+	gateDone := make(chan struct{})
+	earlySig := make(chan os.Signal, 1)
+	go func() {
+		select {
+		case s, ok := <-stop:
+			if ok {
+				earlySig <- s
+				gateCancel()
+			}
+		case <-gateDone:
+		}
+	}()
+	gateErr := kitexx.WaitIDLDepsContext(gateCtx, cfg)
+	close(gateDone)
+	gateCancel()
+	if gateErr != nil {
+		teardown()
+		zlog.Error("server stopped with error", zlog.Err(gateErr))
+		return gateErr
+	}
+	select {
+	case sig := <-earlySig:
+		zlog.Info("stopping before listening", zlog.Str("signal", sig.String()))
+		teardown()
+		return nil
+	default:
 	}
 
 	// Hertz panics, with a goroutine dump, when the port is taken. Two services
@@ -173,11 +242,26 @@ func run(h *server.Hertz, cfg Config, stop <-chan os.Signal) error {
 	// machine, so it gets a sentence instead.
 	if l, err := net.Listen("tcp", addr.String()); err != nil {
 		err = fmt.Errorf("hertzx: cannot listen on %s: %w. Is another service using the port? Give this one its own service.addr", addr, err)
-		kitexx.RunShutdownHooks()
+		teardown()
 		zlog.Error("server stopped with error", zlog.Err(err))
 		return err
 	} else {
 		l.Close()
+	}
+
+	if rt != nil {
+		if err := kitexx.RunStarters(rt); err != nil {
+			teardown()
+			zlog.Error("server stopped with error", zlog.Err(err))
+			return err
+		}
+		if rt.Kafka != nil && !rt.InTakeover() {
+			if err := rt.Kafka.Start(context.Background()); err != nil {
+				teardown()
+				zlog.Error("server stopped with error", zlog.Err(err))
+				return err
+			}
+		}
 	}
 
 	failed := make(chan error, 1)
@@ -190,7 +274,7 @@ func run(h *server.Hertz, cfg Config, stop <-chan os.Signal) error {
 		failed <- h.Run()
 	}()
 	if err := waitListening(addr, failed, 10*time.Second); err != nil {
-		kitexx.RunShutdownHooks()
+		teardown()
 		zlog.Error("server stopped with error", zlog.Err(err))
 		return err
 	}
@@ -207,7 +291,7 @@ func run(h *server.Hertz, cfg Config, stop <-chan os.Signal) error {
 		}
 		if err != nil {
 			_ = h.Shutdown(context.Background())
-			kitexx.RunShutdownHooks()
+			teardown()
 			zlog.Error("server stopped with error", zlog.Err(err))
 			return err
 		}
@@ -215,6 +299,8 @@ func run(h *server.Hertz, cfg Config, stop <-chan os.Signal) error {
 
 	select {
 	case err = <-failed: // the server gave up by itself
+	case sig := <-earlySig:
+		zlog.Info("stopping", zlog.Str("signal", sig.String()))
 	case sig := <-stop:
 		zlog.Info("stopping", zlog.Str("signal", sig.String()))
 	}
@@ -226,12 +312,17 @@ func run(h *server.Hertz, cfg Config, stop <-chan os.Signal) error {
 	}
 	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), kitexx.DrainTimeout(cfg))
-		if serr := h.Shutdown(ctx); serr != nil && !errors.Is(serr, context.Canceled) {
-			zlog.Warn("requests were still in progress when the drain timeout ended", zlog.Err(serr))
+		serr := h.Shutdown(ctx)
+		if (serr != nil && !errors.Is(serr, context.Canceled)) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			cause := serr
+			if cause == nil {
+				cause = ctx.Err()
+			}
+			zlog.Warn("requests were still in progress when the drain timeout ended", zlog.Err(cause))
 		}
 		cancel()
 	}
-	kitexx.RunShutdownHooks()
+	teardown()
 	if err != nil {
 		zlog.Error("server stopped with error", zlog.Err(err))
 		return err

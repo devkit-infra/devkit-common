@@ -33,8 +33,10 @@ func RequireLogin(h *server.Hertz, v *authx.Verifier, spec []byte, publicPaths .
 		public[p] = true
 	}
 	h.Use(func(ctx context.Context, c *app.RequestContext) {
-		path := string(c.Path())
-		if isFrameworkPath(path) || public[string(c.Method())+" "+path] || public[path] {
+		rawPath := string(c.Path())
+		routePath := openapiPath(c)
+		method := string(c.Method())
+		if isFrameworkPath(rawPath) || public[method+" "+routePath] || public[routePath] || public[method+" "+rawPath] || public[rawPath] {
 			c.Next(ctx)
 			return
 		}
@@ -45,11 +47,16 @@ func RequireLogin(h *server.Hertz, v *authx.Verifier, spec []byte, publicPaths .
 		}
 		id, err := v.Verify(ctx, token)
 		switch {
+		case err == nil:
 		case errors.Is(err, authx.ErrSessionRevoked):
 			rejectRevoked(c, authx.RevokeReason(err))
 			return
-		case err != nil:
+		case errors.Is(err, authx.ErrInvalidToken):
 			reject(c, CodeUnauthenticated, "登录已过期，请重新登录")
+			return
+		default:
+			zlog.Ctx(ctx).Error("verify session", zlog.Err(err))
+			c.AbortWithStatusJSON(503, map[string]any{"code": 5001, "msg": "认证服务暂不可用，请稍后重试"})
 			return
 		}
 		ctx = kitexx.WithIdentity(ctx, id)

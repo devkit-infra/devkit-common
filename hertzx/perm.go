@@ -88,7 +88,7 @@ func RequirePermission(h *server.Hertz, load PermissionLoader, opts ...Permissio
 		zlog.Warn("RequirePermission: the IDL has no `// @perm` line; nothing is guarded")
 	}
 	h.Use(func(ctx context.Context, c *app.RequestContext) {
-		point, ok := required[string(c.Method())+" "+string(c.Path())]
+		point, ok := required[string(c.Method())+" "+openapiPath(c)]
 		if !ok {
 			c.Next(ctx)
 			return
@@ -246,6 +246,26 @@ func PermissionPoints(spec []byte) []PermissionPoint {
 		return out[i].Path < out[j].Path
 	})
 	return out
+}
+
+// openapiPath returns the matched Hertz route pattern in OpenAPI syntax
+// ("/v1/ai/accounts/:id" -> "/v1/ai/accounts/{id}", "/files/*path" ->
+// "/files/{path}"), falling back to the raw request path when no route matched.
+func openapiPath(c *app.RequestContext) string {
+	fp := c.FullPath()
+	if fp == "" {
+		return string(c.Path())
+	}
+	if !strings.ContainsAny(fp, ":*") {
+		return fp
+	}
+	parts := strings.Split(fp, "/")
+	for i, p := range parts {
+		if len(p) > 1 && (p[0] == ':' || p[0] == '*') {
+			parts[i] = "{" + p[1:] + "}"
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 func itoa(n int64) string {
