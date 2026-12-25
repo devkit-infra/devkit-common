@@ -5,8 +5,8 @@
 所有后端服务共用的 Go 库，按普通 module 引用：
 
 ```sh
-go env -w GOPRIVATE=github.com/sezznaw      # 仅私有仓库需要
-go get github.com/sezznaw/devkit-common@latest
+go env -w GOPRIVATE=github.com/devkit-infra      # 仅私有仓库需要
+go get github.com/devkit-infra/devkit-common@latest
 ```
 
 | 包        | 作用 |
@@ -565,7 +565,7 @@ client:
 
 ### 接口文档（`cmd/apidoc`、`hertzx.ServeDocs`）
 
-API 服务的文档从 IDL 生成。`make gen` 对服务的 IDL 目录跑 `go run github.com/sezznaw/devkit-common/cmd/apidoc -dir <idl>/<服务>/`：
+API 服务的文档从 IDL 生成。`make gen` 对服务的 IDL 目录跑 `go run github.com/devkit-infra/devkit-common/cmd/apidoc -dir <idl>/<服务>/`：
 目录里每个声明了 `service` 的文件（一个领域一个）先给没写注解的结构体字段补上 `api.body`（我们的约定是 POST + JSON），再用 thriftgo 加
 CloudWeGo 的 `thrift-gen-http-swagger` 插件生成，然后合并（schema 名加 `<namespace>.` 前缀，两个领域都有 `ListReq` 不会撞；同一条路由出现在两个文件里报错），
 写到 `cmd/<服务>/openapi.yaml`，`main.go` 把它嵌进二进制。`-idl <文件>` 仍可只生成一个文件。开了 `docs.enabled`，服务就提供 `/openapi.yaml`、`/openapi.json` 和
@@ -593,7 +593,7 @@ local 和 dev 开，生产关。
 ### 错误码与消息（`cmd/errgen`）
 
 码只在 IDL 仓库声明一次：`idl/errors/<领域>.thrift`（`namespace go errcode`，每个 `const i32 名字 = 码` 上一行一句说明）。`make gen` 先用 thriftgo 把它们编成
-`kitex_gen/errcode`，再跑 `go run github.com/sezznaw/devkit-common/cmd/errgen -dir <idl>/errors -out kitex_gen/errcode`，生成 `zz_messages.go`：
+`kitex_gen/errcode`，再跑 `go run github.com/devkit-infra/devkit-common/cmd/errgen -dir <idl>/errors -out kitex_gen/errcode`，生成 `zz_messages.go`：
 `Message(code) string`、`Err(code) error`、`Errf(code, detail string) error`（消息是那句说明，Errf 把 detail 用冒号接在后面的 `BizStatusError`；不是 printf 风格，细节自己拼好）。
 服务写 `return nil, errcode.Err(errcode.MemberNotFound)`，不写消息字符串（lint 规则 `error-msg`）；网关的 `Fail` 把它变成壳，前端从 `x-error-codes` 显示同一句话。
 
@@ -624,7 +624,7 @@ auth:
 ```
 
 访问令牌用 Ed25519 签名（EdDSA，头里带 `kid`）：私钥只在认证服务里，网关只有公钥，所以攻破任何一个网关都签不出令牌。
-`go run github.com/sezznaw/devkit-common/cmd/authkey@latest` 生成一对。旧的 HS256 共用密钥（`secret`）只为迁移保留：网关同时配着它和
+`go run github.com/devkit-infra/devkit-common/cmd/authkey@latest` 生成一对。旧的 HS256 共用密钥（`secret`）只为迁移保留：网关同时配着它和
 公钥时两种都认，等最后一个 HS256 令牌过期（access_ttl）就从所有服务拿掉；刷新令牌不是 JWT，切换不用大家重新登录。
 
 **下游核对登录者（`identity:`）**：网关把登录者（uid、realm、会话）放进调用链的 metainfo 往下传，但 metainfo 是调用方自己写的，

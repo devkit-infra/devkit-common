@@ -10,8 +10,8 @@ import (
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 
-	"github.com/sezznaw/devkit-common/metricsx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // CodeForbidden is the business code of a request refused because its

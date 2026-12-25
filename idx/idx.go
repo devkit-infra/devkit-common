@@ -60,7 +60,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Epoch is the zero of the timestamp bits: 2026-01-01T00:00:00Z. It is for

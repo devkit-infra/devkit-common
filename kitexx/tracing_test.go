@@ -14,7 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 // recordSpans installs a tracer provider that keeps every span in memory for

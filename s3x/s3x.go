@@ -36,12 +36,12 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/sezznaw/devkit-common/config"
-	"github.com/sezznaw/devkit-common/metricsx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
-const tracerName = "github.com/sezznaw/devkit-common/s3x"
+const tracerName = "github.com/devkit-infra/devkit-common/s3x"
 
 // Config is the `s3:` section of a service configuration.
 type Config struct {

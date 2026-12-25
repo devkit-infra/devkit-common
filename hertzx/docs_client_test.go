@@ -6,7 +6,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/sezznaw/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/kitexx"
 )
 
 func TestWithDeviceHeaders(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/ut"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
-	"github.com/sezznaw/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/metricsx"
 )
 
 func TestMetricsCountByRouteNotPath(t *testing.T) {

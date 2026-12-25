@@ -15,7 +15,7 @@ import (
 	"github.com/nacos-group/nacos-sdk-go/v2/model"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // cluster is the Nacos cluster name instances are registered under. It is what

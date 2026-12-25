@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
-	"github.com/sezznaw/devkit-common/authx"
+	"github.com/devkit-infra/devkit-common/authx"
 )
 
 // The idempotency key of a request made by a login carries the login's uid:

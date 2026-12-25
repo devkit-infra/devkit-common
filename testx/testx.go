@@ -44,16 +44,16 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
 
-	"github.com/sezznaw/devkit-common/authx"
-	"github.com/sezznaw/devkit-common/centrifugox"
-	"github.com/sezznaw/devkit-common/config"
-	"github.com/sezznaw/devkit-common/delayx"
-	"github.com/sezznaw/devkit-common/idx"
-	"github.com/sezznaw/devkit-common/kafkax"
-	"github.com/sezznaw/devkit-common/kitexx"
-	"github.com/sezznaw/devkit-common/mysqlx"
-	"github.com/sezznaw/devkit-common/redisx"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/authx"
+	"github.com/devkit-infra/devkit-common/centrifugox"
+	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/delayx"
+	"github.com/devkit-infra/devkit-common/idx"
+	"github.com/devkit-infra/devkit-common/kafkax"
+	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/mysqlx"
+	"github.com/devkit-infra/devkit-common/redisx"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 // DSNEnv names the root DSN of the test MySQL server:

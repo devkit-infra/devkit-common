@@ -4,7 +4,7 @@ import (
 	"context"
 	"os"
 
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // DLQFlag reports whether the process was started with --dlq and returns

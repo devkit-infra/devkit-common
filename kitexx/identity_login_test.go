@@ -8,8 +8,8 @@ import (
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/sezznaw/devkit-common/authx"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/authx"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 // identity.require_login: a call from a gateway must claim a login unless the method is anonymous, and the

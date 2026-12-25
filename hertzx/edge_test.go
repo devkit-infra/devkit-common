@@ -11,9 +11,9 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/ut"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
-	"github.com/sezznaw/devkit-common/kitexx"
-	"github.com/sezznaw/devkit-common/metricsx"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 const (

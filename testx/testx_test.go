@@ -13,9 +13,9 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/server"
 	"gorm.io/gorm"
 
-	"github.com/sezznaw/devkit-common/delayx"
-	"github.com/sezznaw/devkit-common/kafkax"
-	"github.com/sezznaw/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/delayx"
+	"github.com/devkit-infra/devkit-common/kafkax"
+	"github.com/devkit-infra/devkit-common/kitexx"
 )
 
 func TestRuntimeInProcess(t *testing.T) {

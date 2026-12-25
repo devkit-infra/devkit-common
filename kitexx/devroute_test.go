@@ -12,8 +12,8 @@ import (
 	"github.com/cloudwego/kitex/client/callopt"
 	"github.com/cloudwego/kitex/pkg/discovery"
 
-	"github.com/sezznaw/devkit-common/devroute"
-	"github.com/sezznaw/devkit-common/nacosx"
+	"github.com/devkit-infra/devkit-common/devroute"
+	"github.com/devkit-infra/devkit-common/nacosx"
 )
 
 func TestMergeInstancesDropsTaggedBaselineAndBadTags(t *testing.T) {

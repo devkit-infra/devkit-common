@@ -1,4 +1,4 @@
-module github.com/sezznaw/devkit-common
+module github.com/devkit-infra/devkit-common
 
 go 1.26.0
 

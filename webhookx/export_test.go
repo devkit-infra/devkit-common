@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/sezznaw/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/kitexx"
 )
 
 func freePort(t *testing.T) string {

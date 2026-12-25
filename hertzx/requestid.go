@@ -7,7 +7,7 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 
-	"github.com/sezznaw/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/kitexx"
 )
 
 // RequestID puts the request_id of a request body into ctx

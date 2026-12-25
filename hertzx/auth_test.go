@@ -12,10 +12,10 @@ import (
 	"github.com/cloudwego/hertz/pkg/common/ut"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/sezznaw/devkit-common/authx"
-	"github.com/sezznaw/devkit-common/config"
-	"github.com/sezznaw/devkit-common/kitexx"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/authx"
+	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 const spec = `openapi: 3.0.3

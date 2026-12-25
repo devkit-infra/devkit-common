@@ -31,14 +31,14 @@ import (
 	"gopkg.in/yaml.v3"
 	"gorm.io/gorm"
 
-	"github.com/sezznaw/devkit-common/authx"
-	"github.com/sezznaw/devkit-common/config"
-	"github.com/sezznaw/devkit-common/httpx"
-	"github.com/sezznaw/devkit-common/kafkax"
-	"github.com/sezznaw/devkit-common/nacosx"
-	"github.com/sezznaw/devkit-common/redisx"
-	"github.com/sezznaw/devkit-common/zlog"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/authx"
+	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/httpx"
+	"github.com/devkit-infra/devkit-common/kafkax"
+	"github.com/devkit-infra/devkit-common/nacosx"
+	"github.com/devkit-infra/devkit-common/redisx"
+	"github.com/devkit-infra/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 func resetShutdownHooks(t *testing.T) {

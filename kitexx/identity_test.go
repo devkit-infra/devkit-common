@@ -8,8 +8,8 @@ import (
 	"github.com/bytedance/gopkg/cloud/metainfo"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/sezznaw/devkit-common/authx"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/authx"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 // The login a call claims must be proven by the token it carries: log mode lets a failure through and counts

@@ -7,7 +7,7 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 
-	"github.com/sezznaw/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/metricsx"
 )
 
 // Metrics counts and times every HTTP request (http_server_requests_total,

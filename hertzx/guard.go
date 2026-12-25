@@ -15,10 +15,10 @@ import (
 	"github.com/redis/go-redis/v9"
 	"gopkg.in/yaml.v3"
 
-	"github.com/sezznaw/devkit-common/devroute"
-	"github.com/sezznaw/devkit-common/kitexx"
-	"github.com/sezznaw/devkit-common/metricsx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/devroute"
+	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Guard is the middleware of the `guard:` section (New installs it): a

@@ -18,8 +18,8 @@ import (
 	"github.com/bytedance/gopkg/cloud/metainfo"
 	"github.com/golang-jwt/jwt/v5"
 
-	"github.com/sezznaw/devkit-common/config"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 // a cluster in miniature: an RSA key whose public half a TLS server serves as JWKS, and the projected files.

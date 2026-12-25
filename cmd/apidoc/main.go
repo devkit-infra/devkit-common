@@ -22,7 +22,7 @@
 // RequireLogin reads to decide what to protect. -title / -description on the
 // command line win over the directives.
 //
-//	go run github.com/sezznaw/devkit-common/cmd/apidoc -dir ../idl/ser-api -out cmd/ser-api/openapi.yaml -version v1.2.3
+//	go run github.com/devkit-infra/devkit-common/cmd/apidoc -dir ../idl/ser-api -out cmd/ser-api/openapi.yaml -version v1.2.3
 //
 // -dir documents a gateway whose IDL is a directory, one Thrift file per
 // domain (dir.go); -idl documents a single file.

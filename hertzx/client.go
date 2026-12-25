@@ -7,8 +7,8 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 
-	"github.com/sezznaw/devkit-common/kitexx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // The request headers a client describes itself with. The device type is

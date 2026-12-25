@@ -9,7 +9,7 @@ import (
 
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 func limitedCtx() context.Context {

@@ -15,7 +15,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const tracerName = "github.com/sezznaw/devkit-common/mysqlx"
+const tracerName = "github.com/devkit-infra/devkit-common/mysqlx"
 
 // traceStatements makes every statement of db a client span of the request's
 // trace, named "<operation> <table>" and carrying the statement without its

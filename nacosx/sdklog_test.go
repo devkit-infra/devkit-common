@@ -7,8 +7,8 @@ import (
 	sdklogger "github.com/nacos-group/nacos-sdk-go/v2/common/logger"
 	"go.uber.org/zap/zapcore"
 
-	"github.com/sezznaw/devkit-common/zlog"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 func TestSDKLogGoesThroughZlog(t *testing.T) {

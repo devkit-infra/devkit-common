@@ -7,7 +7,7 @@ import (
 
 	"github.com/cloudwego/kitex/pkg/endpoint"
 
-	"github.com/sezznaw/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/metricsx"
 )
 
 // ServerMetrics counts and times every RPC handled

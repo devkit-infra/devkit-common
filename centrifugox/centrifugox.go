@@ -24,8 +24,8 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/sezznaw/devkit-common/config"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Config is the `centrifugo:` section of a service configuration.
@@ -56,7 +56,7 @@ const (
 	defaultUserChannel = "user:"
 	defaultTokenTTL    = 24 * time.Hour
 	maxResponseBytes   = 4 << 20
-	tracerName         = "github.com/sezznaw/devkit-common/centrifugox"
+	tracerName         = "github.com/devkit-infra/devkit-common/centrifugox"
 )
 
 func (c Config) SourceName() string {

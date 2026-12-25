@@ -22,8 +22,8 @@ import (
 	"github.com/cloudwego/kitex/server"
 	"github.com/cloudwego/kitex/server/genericserver"
 
-	"github.com/sezznaw/devkit-common/config"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 func TestRetryOnlyUnsent(t *testing.T) {

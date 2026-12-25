@@ -10,8 +10,8 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
-	"github.com/sezznaw/devkit-common/mysqlx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/mysqlx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // zlogLogger sends Kitex's own log lines through zlog. Without it a service

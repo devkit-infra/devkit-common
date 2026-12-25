@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sezznaw/devkit-common/kafkax"
-	"github.com/sezznaw/devkit-common/nacosx"
-	"github.com/sezznaw/devkit-common/verifyx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/kafkax"
+	"github.com/devkit-infra/devkit-common/nacosx"
+	"github.com/devkit-infra/devkit-common/verifyx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // VerifyFlag reports whether the process was started with --verify: run

@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sezznaw/devkit-common/nacosx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/nacosx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Dynamic is what may change while the program runs.

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 var pkgLog = zlog.With(zlog.Str("component", "repo"))

@@ -7,8 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 The shared Go library imported by every service that `devkit ngs` generates.
 Three names to keep straight:
 
-- Go module path: `github.com/sezznaw/devkit-common`
-- GitHub repository: `sezznaw/devkit-common` (public)
+- Go module path: `github.com/devkit-infra/devkit-common`
+- GitHub repository: `devkit-infra/devkit-common` (public)
 - Local directory: `devkit-common` (sibling of `../devkit` and `../devkit-registry`; renamed from `common` on 2026-10-08)
 
 It is a runtime dependency of production services, which is why it is its own

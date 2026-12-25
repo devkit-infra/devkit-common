@@ -8,7 +8,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/sezznaw/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/metricsx"
 )
 
 // metricsHook records redis_commands_total{cmd, status} and

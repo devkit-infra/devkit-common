@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sezznaw/devkit-common/nacosx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/nacosx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // levelSource is the part of *nacosx.Client that following the level needs.

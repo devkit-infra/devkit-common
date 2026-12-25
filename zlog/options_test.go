@@ -210,7 +210,7 @@ func TestStacktrace(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The stack starts at the caller, not inside zlog or zap.
-	if stack, _ := rec["stack"].(string); !strings.HasPrefix(stack, "github.com/sezznaw/devkit-common/zlog.TestStacktrace\n") {
+	if stack, _ := rec["stack"].(string); !strings.HasPrefix(stack, "github.com/devkit-infra/devkit-common/zlog.TestStacktrace\n") {
 		t.Errorf("stack = %q", rec["stack"])
 	}
 	if rec["fields.stack"] != "mine" {
@@ -218,7 +218,7 @@ func TestStacktrace(t *testing.T) {
 	}
 
 	New(Options{Stacktrace: "error", Output: &console}).Error("with stack")
-	if got := console.String(); !strings.Contains(got, " with stack\n    stack:\n      github.com/sezznaw/devkit-common/zlog.TestStacktrace\n") || !strings.Contains(got, "options_test.go:") {
+	if got := console.String(); !strings.Contains(got, " with stack\n    stack:\n      github.com/devkit-infra/devkit-common/zlog.TestStacktrace\n") || !strings.Contains(got, "options_test.go:") {
 		t.Errorf("console: %q", got)
 	}
 

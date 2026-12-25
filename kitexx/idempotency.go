@@ -18,9 +18,9 @@ import (
 	"github.com/cloudwego/kitex/pkg/serviceinfo"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/sezznaw/devkit-common/internal/lease"
-	"github.com/sezznaw/devkit-common/metricsx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/internal/lease"
+	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Business codes the idempotency middleware answers with; registered in the

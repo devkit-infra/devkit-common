@@ -12,7 +12,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/sezznaw/devkit-common/otelx"
+	"github.com/devkit-infra/devkit-common/otelx"
 )
 
 // ServerTracing starts a server span for every RPC, continuing the trace the

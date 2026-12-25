@@ -11,7 +11,7 @@
 // message by hand, so the gateway and the front end show the one sentence
 // the IDL declares. `make gen` runs it after kitex:
 //
-//	go run github.com/sezznaw/devkit-common/cmd/errgen -dir ../idl/errors -out kitex_gen/errcode
+//	go run github.com/devkit-infra/devkit-common/cmd/errgen -dir ../idl/errors -out kitex_gen/errcode
 package main
 
 import (

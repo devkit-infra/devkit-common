@@ -6,7 +6,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	"github.com/sezznaw/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/metricsx"
 )
 
 // metricsHook is the franz-go side of the Kafka metrics: records written and

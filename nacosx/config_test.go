@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 type dynamic struct {

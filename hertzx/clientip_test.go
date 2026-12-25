@@ -7,7 +7,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/network"
 
-	"github.com/sezznaw/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/kitexx"
 )
 
 // peerConn is a connection that only knows its remote address.

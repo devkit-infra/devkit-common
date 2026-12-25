@@ -9,7 +9,7 @@ import (
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 // clientCtx is ctx as a client middleware sees it on a call to wallet.Debit.

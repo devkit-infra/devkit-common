@@ -39,12 +39,12 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/sezznaw/devkit-common/config"
-	"github.com/sezznaw/devkit-common/metricsx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
-const tracerName = "github.com/sezznaw/devkit-common/starrocksx"
+const tracerName = "github.com/devkit-infra/devkit-common/starrocksx"
 
 // Config is the `report:` section.
 type Config struct {

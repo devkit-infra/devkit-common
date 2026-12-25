@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sezznaw/devkit-common/config"
-	"github.com/sezznaw/devkit-common/nacosx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/nacosx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // IDL generations and the dependency gate.

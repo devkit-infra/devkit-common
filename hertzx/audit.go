@@ -16,10 +16,10 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/server"
 	"gopkg.in/yaml.v3"
 
-	"github.com/sezznaw/devkit-common/kitexx"
-	"github.com/sezznaw/devkit-common/metricsx"
-	"github.com/sezznaw/devkit-common/otelx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/otelx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // The audit log of a back-office gateway: who did what, when, to what,

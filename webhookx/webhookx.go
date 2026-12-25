@@ -30,12 +30,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/sezznaw/devkit-common/httpx"
-	"github.com/sezznaw/devkit-common/internal/lease"
-	"github.com/sezznaw/devkit-common/kafkax"
-	"github.com/sezznaw/devkit-common/kitexx"
-	"github.com/sezznaw/devkit-common/metricsx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/httpx"
+	"github.com/devkit-infra/devkit-common/internal/lease"
+	"github.com/devkit-infra/devkit-common/kafkax"
+	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Event is one callback, verified and not seen before.

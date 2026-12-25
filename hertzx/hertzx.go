@@ -28,11 +28,11 @@ import (
 	hconfig "github.com/cloudwego/hertz/pkg/common/config"
 	"github.com/hertz-contrib/cors"
 
-	"github.com/sezznaw/devkit-common/devroute"
-	"github.com/sezznaw/devkit-common/kitexx"
-	"github.com/sezznaw/devkit-common/nacosx"
-	"github.com/sezznaw/devkit-common/otelx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/devroute"
+	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/nacosx"
+	"github.com/devkit-infra/devkit-common/otelx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Config is the configuration of an RPC service, key for key: service, nacos,

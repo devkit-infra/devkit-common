@@ -62,7 +62,7 @@ func (c Config) sampleRatio() float64 {
 func (c Config) insecure() bool { return c.Insecure == nil || *c.Insecure }
 
 // tracerName is the instrumentation scope of the spans kit-common starts.
-const tracerName = "github.com/sezznaw/devkit-common"
+const tracerName = "github.com/devkit-infra/devkit-common"
 
 // Tracer is what kitexx and hertzx start their spans with. It follows the
 // global provider, so a span started before Init is a no-op.

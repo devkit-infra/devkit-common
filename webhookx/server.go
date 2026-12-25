@@ -11,9 +11,9 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/server"
 	hconfig "github.com/cloudwego/hertz/pkg/common/config"
 
-	"github.com/sezznaw/devkit-common/hertzx"
-	"github.com/sezznaw/devkit-common/kitexx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/hertzx"
+	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 var servers sync.Map // *kitexx.Runtime -> *server.Hertz

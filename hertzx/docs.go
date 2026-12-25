@@ -15,8 +15,8 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/server"
 	"gopkg.in/yaml.v3"
 
-	"github.com/sezznaw/devkit-common/kitexx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // scalarBundle is the Scalar API Reference bundle (docs/README.md says which

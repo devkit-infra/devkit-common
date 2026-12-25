@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sezznaw/devkit-common/nacosx"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/nacosx"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 const sampleIDLDeps = `# Written by make gen. Do not edit.

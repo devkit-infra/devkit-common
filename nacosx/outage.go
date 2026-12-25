@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // outageState is what the process knows about the connection to Nacos, for

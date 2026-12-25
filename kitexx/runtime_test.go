@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sezznaw/devkit-common/mysqlx"
-	"github.com/sezznaw/devkit-common/redisx"
+	"github.com/devkit-infra/devkit-common/mysqlx"
+	"github.com/devkit-infra/devkit-common/redisx"
 )
 
 func TestRuntimeWithoutMySQL(t *testing.T) {

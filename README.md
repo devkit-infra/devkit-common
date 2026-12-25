@@ -5,8 +5,8 @@
 Shared Go library for all backend services. Import it as a normal module:
 
 ```sh
-go env -w GOPRIVATE=github.com/sezznaw      # only if the repository is private
-go get github.com/sezznaw/devkit-common@latest
+go env -w GOPRIVATE=github.com/devkit-infra      # only if the repository is private
+go get github.com/devkit-infra/devkit-common@latest
 ```
 
 | Package   | Purpose |
@@ -857,7 +857,7 @@ Without `types` the header is not read at all (a back-office gateway); with them
 ### API documentation (`cmd/apidoc`, `hertzx.ServeDocs`)
 
 An API service documents itself from its IDL. `make gen` runs
-`go run github.com/sezznaw/devkit-common/cmd/apidoc -dir <idl>/<service>/` on
+`go run github.com/devkit-infra/devkit-common/cmd/apidoc -dir <idl>/<service>/` on
 the service's IDL directory: every file that declares a `service` (one per
 domain) is run through thriftgo with CloudWeGo's `thrift-gen-http-swagger`
 plugin after `api.body` has been added to every bare struct field (the
@@ -942,7 +942,7 @@ they live. Lint rule `paging` refuses bare `page` / `page_size` / `total` fields
 Codes are declared once, in the IDL repository: `idl/errors/<domain>.thrift`
 (`namespace go errcode`, a one-line comment above each `const i32 Name = code`).
 `make gen` compiles them with thriftgo into `kitex_gen/errcode` and then runs
-`go run github.com/sezznaw/devkit-common/cmd/errgen -dir <idl>/errors -out kitex_gen/errcode`,
+`go run github.com/devkit-infra/devkit-common/cmd/errgen -dir <idl>/errors -out kitex_gen/errcode`,
 which writes `zz_messages.go` with `Message(code) string`, `Err(code) error`
 and `Errf(code, detail string) error` (a `BizStatusError` whose message is the
 comment, with the detail appended after a colon; not printf-style, format the
@@ -980,7 +980,7 @@ auth:
 Access tokens are signed with Ed25519 (EdDSA, a `kid` header): the private
 key lives in the authentication service only, gateways hold public keys, so
 no gateway taken over can sign a token. `go run
-github.com/sezznaw/devkit-common/cmd/authkey@latest` makes a pair. The legacy
+github.com/devkit-infra/devkit-common/cmd/authkey@latest` makes a pair. The legacy
 shared HS256 `secret` is for the migration: a gateway with both accepts both;
 once the last HS256 token has expired (access_ttl) remove it everywhere.
 Refresh tokens are not JWTs, so the switch logs nobody out.

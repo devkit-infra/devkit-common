@@ -8,7 +8,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/sezznaw/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/config"
 )
 
 // GuardConfig is the `guard:` section of an API service: what the gateway

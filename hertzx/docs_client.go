@@ -5,7 +5,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/sezznaw/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/kitexx"
 )
 
 // withDeviceHeaders documents the headers hertzx.Client reads in the OpenAPI

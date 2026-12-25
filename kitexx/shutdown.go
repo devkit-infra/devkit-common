@@ -10,7 +10,7 @@ import (
 
 	"github.com/cloudwego/kitex/pkg/registry"
 
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // delayedRegistry keeps the listener open for a while after deregistering.

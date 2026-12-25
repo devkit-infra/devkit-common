@@ -25,8 +25,8 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/sezznaw/devkit-common/internal/lease"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/internal/lease"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Job is one scheduled task of a service.
@@ -60,7 +60,7 @@ const (
 	// lockTTLSlack is kept only for custom Locker implementations that do not
 	// implement redis.Cmdable; real Redis clients use a short renewed lease.
 	lockTTLSlack = time.Minute
-	tracerName   = "github.com/sezznaw/devkit-common/jobx"
+	tracerName   = "github.com/devkit-infra/devkit-common/jobx"
 )
 
 // leaseTTL is how long a job's lock lives without renewal: short so a killed

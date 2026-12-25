@@ -12,12 +12,12 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
 
-	"github.com/sezznaw/devkit-common/config"
-	"github.com/sezznaw/devkit-common/delayx"
-	"github.com/sezznaw/devkit-common/kafkax"
-	"github.com/sezznaw/devkit-common/mysqlx"
-	"github.com/sezznaw/devkit-common/redisx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/delayx"
+	"github.com/devkit-infra/devkit-common/kafkax"
+	"github.com/devkit-infra/devkit-common/mysqlx"
+	"github.com/devkit-infra/devkit-common/redisx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // EnsureFrameworkTables creates the tables the framework itself uses in the

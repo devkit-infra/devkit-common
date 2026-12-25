@@ -12,8 +12,8 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/cloudwego/kitex/pkg/kerrors"
 
-	"github.com/sezznaw/devkit-common/redisx"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/redisx"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 // The shapes Kitex generates: a request with a request_id, the *Args wrapper

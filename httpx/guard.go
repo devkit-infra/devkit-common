@@ -11,8 +11,8 @@ import (
 
 	"github.com/sony/gobreaker/v2"
 
-	"github.com/sezznaw/devkit-common/metricsx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // ErrCircuitOpen: the provider has been failing and the breaker is open;

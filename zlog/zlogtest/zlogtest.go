@@ -18,7 +18,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Record is one log record. Fields holds everything but level and message,

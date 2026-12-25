@@ -27,7 +27,7 @@ import (
 
 	"github.com/bytedance/gopkg/cloud/metainfo"
 
-	"github.com/sezznaw/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/config"
 )
 
 const (

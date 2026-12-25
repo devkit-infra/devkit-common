@@ -3,7 +3,7 @@ package kitexx
 import (
 	"testing"
 
-	"github.com/sezznaw/devkit-common/mysqlx"
+	"github.com/devkit-infra/devkit-common/mysqlx"
 )
 
 // source service: own database and account from tenant + domain, password

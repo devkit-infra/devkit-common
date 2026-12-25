@@ -13,7 +13,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/sezznaw/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/config"
 )
 
 func setup(t *testing.T) (*Issuer, *Verifier, *miniredis.Miniredis) {

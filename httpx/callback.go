@@ -5,7 +5,7 @@ import (
 	"net"
 	"strings"
 
-	"github.com/sezznaw/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/config"
 )
 
 // Callback is the `callback:` entry of a provider: the rules for the

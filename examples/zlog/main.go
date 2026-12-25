@@ -17,7 +17,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 func main() {

@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Change is one key of a configuration that is not what it was.

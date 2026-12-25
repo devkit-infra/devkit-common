@@ -8,8 +8,8 @@ import (
 
 	"gorm.io/gorm/logger"
 
-	"github.com/sezznaw/devkit-common/testx"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/testx"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 // Two versions of the same table: the second adds a column and an index.

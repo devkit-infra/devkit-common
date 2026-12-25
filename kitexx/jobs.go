@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sezznaw/devkit-common/jobx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/jobx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // JobFlags reads the two job arguments off the command line, before the

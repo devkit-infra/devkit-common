@@ -9,9 +9,9 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/server"
 	"gopkg.in/yaml.v3"
 
-	"github.com/sezznaw/devkit-common/authx"
-	"github.com/sezznaw/devkit-common/kitexx"
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/authx"
+	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Business codes of the login state (idl/errors/common.thrift).

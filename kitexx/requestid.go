@@ -8,7 +8,7 @@ import (
 
 	"github.com/cloudwego/kitex/pkg/endpoint"
 
-	"github.com/sezznaw/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // The request_id of the request being handled travels with ctx inside this

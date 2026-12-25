@@ -16,9 +16,9 @@ import (
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 	"gopkg.in/yaml.v3"
 
-	"github.com/sezznaw/devkit-common/nacosx"
-	"github.com/sezznaw/devkit-common/zlog"
-	"github.com/sezznaw/devkit-common/zlog/zlogtest"
+	"github.com/devkit-infra/devkit-common/nacosx"
+	"github.com/devkit-infra/devkit-common/zlog"
+	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
 
 func TestOptionsRequiresName(t *testing.T) {
