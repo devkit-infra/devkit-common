@@ -20,6 +20,7 @@ import (
 	"github.com/cloudwego/kitex/client/genericclient"
 	"github.com/cloudwego/kitex/pkg/klog"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
+	"github.com/cloudwego/kitex/pkg/serviceinfo"
 	"github.com/cloudwego/kitex/pkg/transmeta"
 	"github.com/cloudwego/kitex/server"
 	"github.com/cloudwego/kitex/server/genericserver"
@@ -691,5 +692,49 @@ func TestConfigProtectionsWeightsAndTakeoverGuards(t *testing.T) {
 	nets, err := (ClientConfig{TrustPrivateProxies: &off, TrustedProxies: []string{"10.99.0.1"}}).Trusted()
 	if err != nil || len(nets) != 1 || !nets[0].Contains(net.ParseIP("10.99.0.1")) || nets[0].Contains(net.ParseIP("192.168.1.1")) {
 		t.Fatalf("TrustPrivateProxies=false: %v %v", nets, err)
+	}
+}
+
+type stubKitexServer struct {
+	server.Server
+	ran func() error
+}
+
+func (s *stubKitexServer) GetServiceInfos() map[string]*serviceinfo.ServiceInfo { return nil }
+func (s *stubKitexServer) Run() error                                           { return s.ran() }
+func (s *stubKitexServer) Stop() error                                          { return nil }
+
+func TestRuntimeRunStartsServerAndRunsStartersAndShutdown(t *testing.T) {
+	resetShutdownHooks(t)
+	zlogtest.Discard(t)
+	t.Setenv("APP_ENV", "local")
+
+	var cfg Config
+	cfg.Service.Name = "ser-run"
+	cfg.Service.Addr = "127.0.0.1:0"
+	cfg.RegistryDisabled = true
+	rt, err := NewRuntime(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var order []string
+	rt.OnStart("worker", func() error {
+		order = append(order, "start")
+		return nil
+	})
+	OnShutdown("cleanup", func() error {
+		order = append(order, "shutdown")
+		return nil
+	})
+	svr := &stubKitexServer{ran: func() error {
+		order = append(order, "serve")
+		return nil
+	}}
+	if err := rt.Run(svr); err != nil {
+		t.Fatalf("rt.Run failed: %v", err)
+	}
+	if !slices.Equal(order, []string{"start", "serve", "shutdown"}) {
+		t.Fatalf("unexpected lifecycle order: %v", order)
 	}
 }

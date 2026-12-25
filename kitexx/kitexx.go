@@ -455,10 +455,10 @@ func (rt *Runtime) Run(svr server.Server) error {
 			return abort("cannot start consumers", err)
 		}
 	}
-	stop()
 	if ctx.Err() != nil {
 		return abort("stopped before starting", ctx.Err())
 	}
+	stop()
 	return Run(svr, rt.Config)
 }
 
