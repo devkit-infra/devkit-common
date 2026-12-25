@@ -129,6 +129,7 @@ func trailingComment(line string) string {
 // and a reader of /docs saw `principal` with no word on what it is. A bare
 // $ref cannot carry siblings in OpenAPI 3.0, so it is wrapped in allOf first
 // (as setNullable does); the generated client types do not change.
+//
 // 结构体类型的字段（金额、分页、列表）插件不带注释，这里按 thrift 字段注释补上。
 func Describe(top *yaml.Node, structs map[string][]field) {
 	comps := mapGet(top, "components")
@@ -317,6 +318,7 @@ func responseSchemas(top, schemas *yaml.Node) map[string]bool {
 // (request bodies, request-only schemas, the copies themselves) is pointed at
 // it, request is updated to hold the copies instead of the originals, and the
 // map from copy name to original name is returned, for the Thrift lookup.
+//
 // 请求和响应共用的结构体拆成两份：请求侧用 "<名>Request" 副本（标 nullable），原 schema 只服务响应（精确的 required）。
 func splitShared(top, schemas *yaml.Node, request map[string]bool) map[string]string {
 	response := responseSchemas(top, schemas)

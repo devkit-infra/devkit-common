@@ -33,12 +33,14 @@ func dryDB(t *testing.T, cfg Config, takeover bool) *gorm.DB {
 	t.Helper()
 	was := inTakeover
 	inTakeover = func() bool { return takeover }
-	t.Cleanup(func() { inTakeover = was; recorderValues.Store(false) })
+	log := newLogger(cfg)
 	db, err := gorm.Open(mysql.New(mysql.Config{DSN: "u:p@tcp(127.0.0.1:1)/x", SkipInitializeWithVersion: true}),
-		&gorm.Config{Logger: newLogger(cfg), DryRun: true, DisableAutomaticPing: true, SkipDefaultTransaction: true})
+		&gorm.Config{Logger: log, DryRun: true, DisableAutomaticPing: true, SkipDefaultTransaction: true})
 	if err != nil {
 		t.Fatal(err)
 	}
+	log.opened()
+	t.Cleanup(func() { inTakeover = was; _ = Close(db) })
 	return db
 }
 
@@ -141,6 +143,42 @@ func TestLogValuesOnlyLocal(t *testing.T) {
 	})
 }
 
+// TestLogValuesEndWithTheirHandle: GORM's recorder logger is one per process,
+// so it keeps the values as long as a handle that asked for them is open. It
+// once kept them until the process ended.
+func TestLogValuesEndWithTheirHandle(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
+	carriesValues := func(db *gorm.DB) bool {
+		t.Helper()
+		logs := zlogtest.Capture(t)
+		var n int64
+		db.Raw("SELECT COUNT(*) FROM log_row WHERE raw = ?", marker).Scan(&n)
+		return strings.Contains(logs.String(), marker)
+	}
+	one, two := dryDB(t, Config{LogValues: true}, false), dryDB(t, Config{LogValues: true}, false)
+	plain := dryDB(t, Config{}, false)
+	for range 2 { // closing twice is no second handle
+		if err := Close(one); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !carriesValues(two) {
+		t.Error("the values of a handle ended with another one")
+	}
+	if err := Close(two); err != nil {
+		t.Fatal(err)
+	}
+	if carriesValues(plain) {
+		t.Error("no handle asks for values any more, and they are in the log")
+	}
+	if _, err := Open(context.Background(), Target{Addr: "127.0.0.1:1", DB: "x", User: "x"}, Config{LogValues: true}); err == nil {
+		t.Fatal("nothing listens there")
+	}
+	if carriesValues(plain) {
+		t.Error("a handle that never opened asked for values")
+	}
+}
+
 // TestLogMasksValuesInMySQLErrors: MySQL quotes the offending value in its
 // error text; the record of a failed statement carries the text without it,
 // the error itself is not touched.
@@ -179,12 +217,19 @@ func TestLogMasksValuesInMySQLErrors(t *testing.T) {
 		if !errors.As(err, &me) || !strings.Contains(err.Error(), marker) {
 			t.Errorf("%d: the error handed back was changed: %v", c.number, err)
 		}
+		// what is left of an error that came from another service is its text
+		if got := MaskValues("remote: " + err.Error()); strings.Contains(got, marker) || !strings.HasPrefix(got, "remote: ") || !strings.Contains(got, c.want) {
+			t.Errorf("%d: MaskValues: %q", c.number, got)
+		}
 	}
 	// an error that is not MySQL's is logged as it is
 	logs := zlogtest.Capture(t)
 	newLogger(Config{}).Trace(context.Background(), time.Now(), func() (string, int64) { return "SELECT 1", 0 }, errors.New("invalid connection 'x'"))
 	if recs := logs.Records(); len(recs) != 1 || recs[0].Fields["err"] != "invalid connection 'x'" {
 		t.Errorf("non-MySQL error: %s", logs)
+	}
+	if got := MaskValues("Duplicate entry"); got != "Duplicate entry" {
+		t.Errorf("MaskValues must leave other texts alone: %q", got)
 	}
 	// a missing row is no error of the query
 	logs = zlogtest.Capture(t)

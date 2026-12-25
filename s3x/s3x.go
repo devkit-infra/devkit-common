@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -29,12 +30,18 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"go.opentelemetry.io/contrib/instrumentation/github.com/aws/aws-sdk-go-v2/otelaws"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/sezznaw/devkit-common/config"
 	"github.com/sezznaw/devkit-common/metricsx"
 	"github.com/sezznaw/devkit-common/zlog"
 )
+
+const tracerName = "github.com/sezznaw/devkit-common/s3x"
 
 // Config is the `s3:` section of a service configuration.
 type Config struct {
@@ -93,6 +100,9 @@ func (c Config) SourceName() string {
 
 // Validate checks the section.
 func (c Config) Validate() error {
+	if c.Timeout < 0 {
+		return fmt.Errorf("s3x: s3.timeout %s: must not be negative", time.Duration(c.Timeout))
+	}
 	switch c.SourceName() {
 	case SourceStatic:
 		if c.Endpoint == "" || c.Bucket == "" {
@@ -194,7 +204,6 @@ func Open(ctx context.Context, t Target, cfg Config, service string) (*Client, e
 	if err != nil {
 		return nil, fmt.Errorf("s3x: aws config: %w", err)
 	}
-	otelaws.AppendMiddlewares(&awsCfg.APIOptions)
 	api := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(t.Endpoint)
 		o.UsePathStyle = t.PathStyle
@@ -294,27 +303,94 @@ func (c *Client) URL(key string) string {
 // Raw is the SDK client, for anything the methods below do not cover.
 func (c *Client) Raw() *s3.Client { return c.api }
 
-func (c *Client) full(key string) string { return c.prefix + "/" + strings.TrimLeft(key, "/") }
+func (c *Client) full(key string) string {
+	clean := strings.TrimLeft(key, "/")
+	if c.prefix == "" {
+		return clean
+	}
+	return c.prefix + "/" + clean
+}
+
+func (c *Client) listPrefix(dir string) string {
+	clean := strings.Trim(dir, "/")
+	if c.prefix == "" {
+		if clean == "" {
+			return ""
+		}
+		return clean + "/"
+	}
+	if clean == "" {
+		return c.prefix + "/"
+	}
+	return c.prefix + "/" + clean + "/"
+}
+
+func rpcMethod(op string) string {
+	switch op {
+	case "put":
+		return "PutObject"
+	case "get":
+		return "GetObject"
+	case "stat":
+		return "HeadObject"
+	case "delete":
+		return "DeleteObject"
+	case "list":
+		return "ListObjectsV2"
+	case "presign_get":
+		return "PresignGetObject"
+	case "presign_put":
+		return "PresignPutObject"
+	default:
+		return op
+	}
+}
 
 func (c *Client) do(ctx context.Context, op, key string, fn func(ctx context.Context) error) error {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
+	return c.run(ctx, op, key, true, fn)
+}
+
+func (c *Client) run(ctx context.Context, op, key string, withTimeout bool, fn func(ctx context.Context) error) error {
+	fullKey := c.full(key)
+	if op == "list" {
+		fullKey = c.listPrefix(key)
+	}
+	ctx, span := otel.Tracer(tracerName).Start(ctx, "s3."+op,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("rpc.system", "aws-api"),
+			attribute.String("rpc.service", "S3"),
+			semconv.RPCMethod(rpcMethod(op)),
+			semconv.AWSS3Bucket(c.bucket),
+			semconv.AWSS3Key(fullKey),
+		))
+	defer span.End()
+
+	runCtx := ctx
+	if withTimeout {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+	}
 	start := time.Now()
-	err := fn(ctx)
+	err := fn(runCtx)
 	status := "ok"
 	if err != nil {
 		status = "error"
 		if errors.Is(err, ErrNotFound) {
 			status = "not_found"
+		} else {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 		}
 	}
 	metricsx.S3Requests.WithLabelValues(op, status).Inc()
 	metricsx.S3Duration.WithLabelValues(op).Observe(time.Since(start).Seconds())
 	log := zlog.Ctx(ctx)
 	if err != nil && status == "error" {
-		log.Error("s3 "+op+" failed", zlog.Str("bucket", c.bucket), zlog.Str("key", c.full(key)), zlog.Dur("latency", time.Since(start)), zlog.Err(err))
+		log.Error("s3 "+op+" failed", zlog.Str("bucket", c.bucket), zlog.Str("key", fullKey), zlog.Dur("latency", time.Since(start)), zlog.Err(err))
 	} else {
-		log.Debug("s3 "+op, zlog.Str("bucket", c.bucket), zlog.Str("key", c.full(key)), zlog.Str("status", status), zlog.Dur("latency", time.Since(start)))
+		log.Debug("s3 "+op, zlog.Str("bucket", c.bucket), zlog.Str("key", fullKey), zlog.Str("status", status), zlog.Dur("latency", time.Since(start)))
 	}
 	return err
 }
@@ -337,24 +413,75 @@ func (c *Client) PutBytes(ctx context.Context, key string, data []byte, contentT
 	return c.Put(ctx, key, bytes.NewReader(data), contentType)
 }
 
-// Get returns the object's content (close it) and its metadata.
+// Get returns the object's content (close it) and its metadata. Waiting for
+// response headers is bounded by ctx and s3.timeout; each subsequent Read on
+// the returned body has an idle timeout of s3.timeout and stops when ctx is
+// canceled; Close releases the underlying request context.
 func (c *Client) Get(ctx context.Context, key string) (io.ReadCloser, *Object, error) {
 	var body io.ReadCloser
 	var obj *Object
-	err := c.do(ctx, "get", key, func(ctx context.Context) error {
-		out, err := c.api.GetObject(context.WithoutCancel(ctx), &s3.GetObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(c.full(key))})
+	err := c.run(ctx, "get", key, false, func(spanCtx context.Context) error {
+		reqCtx, cancelReq := context.WithCancelCause(spanCtx)
+		hdrTimer := time.AfterFunc(c.timeout, func() {
+			cancelReq(context.DeadlineExceeded)
+		})
+		out, err := c.api.GetObject(reqCtx, &s3.GetObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(c.full(key))})
+		stopped := hdrTimer.Stop()
 		if err != nil {
+			cause := context.Cause(reqCtx)
+			cancelReq(nil)
+			if errors.Is(cause, context.DeadlineExceeded) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				return context.DeadlineExceeded
+			}
 			return mapErr(err)
 		}
-		body = out.Body
+		if !stopped && reqCtx.Err() != nil {
+			_ = out.Body.Close()
+			cause := context.Cause(reqCtx)
+			cancelReq(nil)
+			if cause != nil {
+				return cause
+			}
+			return reqCtx.Err()
+		}
+		body = &timedBody{rc: out.Body, ctx: reqCtx, cancel: cancelReq, timeout: c.timeout}
 		obj = &Object{Key: key, Size: aws.ToInt64(out.ContentLength), ContentType: aws.ToString(out.ContentType), LastModified: aws.ToTime(out.LastModified), ETag: aws.ToString(out.ETag)}
 		return nil
 	})
 	return body, obj, err
 }
 
-// GetBytes is Get for small objects.
+type timedBody struct {
+	rc      io.ReadCloser
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	timeout time.Duration
+	once    sync.Once
+}
+
+func (b *timedBody) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(b.timeout, func() {
+		b.cancel(context.DeadlineExceeded)
+	})
+	n, err := b.rc.Read(p)
+	timer.Stop()
+	if err != nil && errors.Is(err, context.Canceled) && errors.Is(context.Cause(b.ctx), context.DeadlineExceeded) {
+		err = context.DeadlineExceeded
+	}
+	return n, err
+}
+
+func (b *timedBody) Close() error {
+	err := b.rc.Close()
+	b.once.Do(func() { b.cancel(nil) })
+	return err
+}
+
+// GetBytes is Get for small objects; the entire download (headers and body)
+// must finish within s3.timeout and ctx's deadline.
 func (c *Client) GetBytes(ctx context.Context, key string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 	body, _, err := c.Get(ctx, key)
 	if err != nil {
 		return nil, err
@@ -385,22 +512,52 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 	})
 }
 
-// List returns the keys under dir (relative to the prefix), at most limit
-// (0 = 1000).
+// List returns the keys under dir (relative to the service's prefix; "" or "/"
+// lists the service's root), paginating up to limit objects (limit <= 0
+// defaults to 1000).
 func (c *Client) List(ctx context.Context, dir string, limit int) ([]Object, error) {
 	var out []Object
 	err := c.do(ctx, "list", dir, func(ctx context.Context) error {
-		max := int32(1000)
-		if limit > 0 && limit < 1000 {
-			max = int32(limit)
+		capLimit := limit
+		if capLimit <= 0 {
+			capLimit = 1000
 		}
-		p := c.full(strings.TrimRight(dir, "/")) + "/"
-		res, err := c.api.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(c.bucket), Prefix: aws.String(p), MaxKeys: aws.Int32(max)})
-		if err != nil {
-			return err
+		p := c.listPrefix(dir)
+		trim := ""
+		if c.prefix != "" {
+			trim = c.prefix + "/"
 		}
-		for _, o := range res.Contents {
-			out = append(out, Object{Key: strings.TrimPrefix(aws.ToString(o.Key), c.prefix+"/"), Size: aws.ToInt64(o.Size), LastModified: aws.ToTime(o.LastModified), ETag: aws.ToString(o.ETag)})
+		var token *string
+		for len(out) < capLimit {
+			rem := capLimit - len(out)
+			pageSize := int32(1000)
+			if rem < 1000 {
+				pageSize = int32(rem)
+			}
+			res, err := c.api.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+				Bucket:            aws.String(c.bucket),
+				Prefix:            aws.String(p),
+				MaxKeys:           aws.Int32(pageSize),
+				ContinuationToken: token,
+			})
+			if err != nil {
+				return err
+			}
+			for _, o := range res.Contents {
+				out = append(out, Object{
+					Key:          strings.TrimPrefix(aws.ToString(o.Key), trim),
+					Size:         aws.ToInt64(o.Size),
+					LastModified: aws.ToTime(o.LastModified),
+					ETag:         aws.ToString(o.ETag),
+				})
+				if len(out) >= capLimit {
+					break
+				}
+			}
+			if len(res.Contents) == 0 || !aws.ToBool(res.IsTruncated) || res.NextContinuationToken == nil || *res.NextContinuationToken == "" {
+				break
+			}
+			token = res.NextContinuationToken
 		}
 		return nil
 	})

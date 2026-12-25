@@ -46,6 +46,66 @@ func TestPrepare(t *testing.T) {
 	}
 }
 
+func TestPrepareScannerGuardsStringsCommentsAndMultiStatements(t *testing.T) {
+	c := &Client{tenant: "tenant_a"}
+
+	// :tenant inside string literals, quoted identifiers, or comments does not count.
+	noTenant := []string{
+		"SELECT COUNT(*) FROM bet WHERE memo = ':tenant'",
+		`SELECT COUNT(*) FROM bet WHERE memo = ":tenant"`,
+		"SELECT COUNT(*) FROM `:tenant`",
+		"SELECT uid, amount FROM bet\n-- WHERE tenant_id = :tenant\n",
+		"SELECT uid, amount FROM bet\n# WHERE tenant_id = :tenant\nLIMIT 10",
+		"SELECT uid, amount FROM bet /* WHERE tenant_id = :tenant */ LIMIT 10",
+		"SELECT uid FROM bet WHERE tenant_id = :tenant_id",
+	}
+	for _, q := range noTenant {
+		if _, _, err := c.prepare(q, nil); !errors.Is(err, ErrNoTenant) {
+			t.Errorf("query %q: err = %v, want ErrNoTenant", q, err)
+		}
+	}
+
+	// Escaped quotes inside string literals (\' and '') must not desync the scanner.
+	escaped := []struct {
+		in   string
+		args []any
+		want int
+	}{
+		{`SELECT uid FROM bet WHERE note = 'it\'s' AND tenant_id = :tenant`, nil, 1},
+		{`SELECT uid FROM bet WHERE note = 'it''s' AND tenant_id = :tenant`, nil, 1},
+		{`SELECT uid FROM bet WHERE note = "a\"b""c" AND tenant_id = :tenant AND status = ?`, []any{1}, 2},
+		{"# leading hash comment\n/* block ? :tenant */ SELECT uid FROM bet WHERE tenant_id = :tenant -- really?", nil, 1},
+		{"SELECT uid FROM bet WHERE note = 'semi;colon' AND tenant_id = :tenant; -- trailing comment\n  ", nil, 1},
+		{"(SELECT uid FROM a WHERE tenant_id = :tenant) UNION ALL (SELECT uid FROM b WHERE tenant_id = :tenant)", nil, 2},
+	}
+	for _, tc := range escaped {
+		out, args, err := c.prepare(tc.in, tc.args)
+		if err != nil {
+			t.Errorf("query %q failed: %v", tc.in, err)
+			continue
+		}
+		if len(args) != tc.want || args[0] != "tenant_a" {
+			t.Errorf("query %q -> out=%q args=%v, want %d args starting with tenant_a", tc.in, out, args, tc.want)
+		}
+	}
+
+	// Non-SELECT, CTE writes, multi-statements, INTO OUTFILE, and unclosed literals/comments are refused.
+	notReadOnly := []string{
+		"SELECT 1 FROM t WHERE tenant_id = :tenant; DROP TABLE t",
+		"SELECT 1 FROM t WHERE tenant_id = :tenant; SELECT 2 FROM t WHERE tenant_id = :tenant",
+		"WITH x AS (SELECT 1) DELETE FROM bet WHERE tenant_id = :tenant",
+		"WITH x AS (SELECT 1), y AS (SELECT 2) UPDATE bet SET amount = 0 WHERE tenant_id = :tenant",
+		"SELECT uid FROM bet WHERE tenant_id = :tenant INTO OUTFILE 's3://bucket/x'",
+		"SELECT uid FROM bet WHERE tenant_id = :tenant /* unclosed",
+		"SELECT uid FROM bet WHERE note = 'unclosed AND tenant_id = :tenant",
+	}
+	for _, q := range notReadOnly {
+		if _, _, err := c.prepare(q, nil); !errors.Is(err, ErrNotReadOnly) {
+			t.Errorf("query %q: err = %v, want ErrNotReadOnly", q, err)
+		}
+	}
+}
+
 // TestAgainstMySQL uses a MySQL as the stand-in for StarRocks (same protocol):
 // Query scans structs and scalars, QueryRow one row, the row cap applies.
 func TestAgainstMySQL(t *testing.T) {
@@ -110,5 +170,10 @@ func TestAgainstMySQL(t *testing.T) {
 	var bad []struct{ Nope int }
 	if err := c.Query(ctx, &bad, "SELECT uid FROM member WHERE tenant_id = :tenant"); err == nil {
 		t.Fatal("unmapped column accepted")
+	}
+	// Escaped quotes and comments with ? work end-to-end with InterpolateParams against MySQL.
+	var cnt int64
+	if err := c.QueryRow(ctx, &cnt, `SELECT COUNT(*) FROM member WHERE username != 'it\'s' AND tenant_id = :tenant AND status = ? -- really?`, 1); err != nil || cnt != 2 {
+		t.Fatalf("escaped quote + comment ?: cnt=%d err=%v", cnt, err)
 	}
 }

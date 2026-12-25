@@ -96,6 +96,19 @@ same way.
     leaves it as it is instead of pre-encoding it to `json.RawMessage`, or the
     console could no longer ask it for its lines. It must not be a Stringer or
     an error: `zap.Any` would write those as a string.
+  - *A log call never panics because of a value*, and the limit
+    (`max_field_bytes`) changes nothing about that. `clipField` measures a
+    value by calling its own `Error`, `String` or `MarshalJSON`, before zap
+    and its recover: until 2026-12-24 a nil pointer in an error that is not nil
+    was `<nil>` on a laptop (no limit) and a panic in dev, uat and prod (8192).
+    It recovers and hands the field on unchanged, so that zap writes what it
+    writes without a limit. zap does not recover from a `MarshalJSON`, with or
+    without a limit: `reflectedEncoder` (JSON) and `AddReflected` (console) do.
+    `TestValueThatPanics` has every case in both formats, with and without the
+    limit. Every kind of value is cut (`TestMaxFieldBytesCutsEveryKind`): bytes
+    as base64 that still decodes, arrays and objects measured with zap's JSON
+    encoder (`fieldJSON`) and handed on as they came when they fit, because the
+    console writes those its own way, and the `errVerbose` zap adds.
   - *Cost.* `core.log` checks the level before converting fields, so a call
     below the level allocates nothing; otherwise cost equals raw zap
     (benchmarks in the test file).
@@ -335,8 +348,14 @@ same way.
   in data. GORM: `SkipDefaultTransaction`, `NowFunc` UTC, the DSN pins
   parseTime/loc=UTC/time_zone/utf8mb4 and timeouts, `zlogger` bridges GORM's
   logger to `zlog.Ctx(ctx)` (debug / slow warn / error, `ErrRecordNotFound` is
-  not an error), `gorm.io/plugin/opentelemetry` makes each statement a span
-  (`WithoutMetrics`, `WithoutQueryVariables`). `gorm.Open` dials by itself, so a
+  not an error), `traceStatements` (tracing.go) makes each statement a span,
+  named `<operation> <table>`, with the statement and never its values. It
+  replaced `gorm.io/plugin/opentelemetry` on 2026-12-24, whose names and
+  attributes it kept (compared span by span on 20 kinds of statement): that
+  plugin imports the ClickHouse and PostgreSQL drivers unconditionally, which
+  linked 52 packages into every service and had pgx and ch-go to be raised
+  for their vulnerabilities. Do not bring it back for a feature: it is six
+  pairs of callbacks. `gorm.Open` dials by itself, so a
   database that is down fails at "connect to", not at the ping; both carry the
   same `hint`. `TestAgainstMySQL` needs `MYSQL_TEST_DSN_ROOT` on any TCP
   address and account, which it parses (ParseDSN) and writes into its
@@ -358,12 +377,14 @@ same way.
   `Trace` a statement with the values already in it. mysqlx sets that
   variable once in `init`, steered by the atomic `recorderValues` (assigning
   it in `Open` would be a data race between handles opened and used side by
-  side under `-race`). `mysql.log_values` puts the values back only when
+  side under `-race`), the number of open handles with log_values: `Open`
+  counts one, `Close` takes it back. `mysql.log_values` puts the values back only when
   `config.IsLocal()` and not in takeover mode (the `httpx` `debug` rule),
   with a WARN either way. `maskValues` replaces the value MySQL quotes in
   1062 / 1366 / 1292 texts in the *logged copy* of the error (greedy
-  regexes, the value may hold quotes); the error returned to the caller is
-  never touched, services match on its text. `logvalues_test.go` runs every
+  regexes, the value may hold quotes) and in the span's; the error returned to the caller is
+  never touched, services match on its text. `MaskValues(text)` is the same
+  for code that has only the text. `logvalues_test.go` runs every
   statement shape on a DryRun handle; the duplicate-key case is a subtest of
   `TestAgainstMySQL` (from the time CI's mysql job picked its tests by name;
   it runs every test now, see Commands).
@@ -955,8 +976,3 @@ same way.
   standard library is the Go patch version of the machine, not this module.
   v0.83.1 (2026-12-18) raised x/net, brotli, klauspost/compress, pgx and ch-go
   for that reason, after a project found them on its own services.
-- `github.com/ClickHouse/ch-go` and `github.com/ClickHouse/clickhouse-go/v2`
-  go up together. Both are indirect (gorm.io/plugin/opentelemetry imports
-  gorm.io/driver/clickhouse, nothing here talks to ClickHouse): ch-go v0.65.0
-  changed its `compress` package and clickhouse-go v2.30.0 no longer compiles
-  against it; v2.32.0 is the first that requires ch-go v0.65.0.

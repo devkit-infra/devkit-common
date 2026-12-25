@@ -30,7 +30,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"regexp"
 	"strings"
 	"time"
 
@@ -174,54 +173,260 @@ var ErrNotReadOnly = errors.New("starrocksx: only SELECT (or WITH ... SELECT) ru
 // ErrTooManyRows: the result exceeds report.max_rows.
 var ErrTooManyRows = errors.New("starrocksx: too many rows: page the query (LIMIT/OFFSET) or aggregate")
 
-var tenantPH = regexp.MustCompile(`:tenant\b`)
-var leading = regexp.MustCompile(`(?is)^\s*(?:--[^\n]*\n\s*|/\*.*?\*/\s*)*(select|with)\b`)
+type tokenKind uint8
 
-// prepare checks the statement and turns `:tenant` into a positional `?`
-// with the tenant inserted at the right place among args.
+const (
+	tokWord tokenKind = iota + 1
+	tokSymbol
+	tokLiteral
+)
+
+type sqlToken struct {
+	kind  tokenKind
+	text  string
+	depth int
+}
+
+// prepare scans the statement (aware of single/double/backtick quotes,
+// backslash and doubled-quote escapes, and -- / # / /* */ comments), verifies
+// it is a single read-only SELECT (or WITH ... SELECT), and rewrites each
+// `:tenant` outside strings and comments into `?` with the deployment's tenant
+// inserted at the matching argument position.
 func (c *Client) prepare(query string, args []any) (string, []any, error) {
-	if !leading.MatchString(query) {
-		return "", nil, ErrNotReadOnly
-	}
-	if !tenantPH.MatchString(query) {
-		return "", nil, ErrNoTenant
-	}
 	var sb strings.Builder
+	sb.Grow(len(query))
 	out := make([]any, 0, len(args)+2)
 	ai := 0
-	inStr := byte(0)
-	for i := 0; i < len(query); i++ {
+	tenants := 0
+
+	var tokens []sqlToken
+	depth := 0
+	afterSemi := false
+
+	for i := 0; i < len(query); {
 		ch := query[i]
-		if inStr != 0 {
+
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
 			sb.WriteByte(ch)
-			if ch == inStr {
-				inStr = 0
+			i++
+			continue
+		}
+
+		// Line comments: -- ... \n and # ... \n. Stripped so any `?` or
+		// `:tenant` inside a comment neither consumes arguments nor confuses
+		// client-side parameter interpolation.
+		if ch == '#' || (ch == '-' && i+1 < len(query) && query[i+1] == '-') {
+			for i < len(query) && query[i] != '\n' {
+				i++
 			}
 			continue
 		}
-		switch {
-		case ch == '\'' || ch == '"' || ch == '`':
-			inStr = ch
+
+		// Block comments: /* ... */.
+		if ch == '/' && i+1 < len(query) && query[i+1] == '*' {
+			end := strings.Index(query[i+2:], "*/")
+			if end < 0 {
+				return "", nil, fmt.Errorf("%w: unclosed block comment", ErrNotReadOnly)
+			}
+			sb.WriteByte(' ')
+			i += 2 + end + 2
+			continue
+		}
+
+		if afterSemi {
+			return "", nil, fmt.Errorf("%w: multiple statements are not allowed", ErrNotReadOnly)
+		}
+
+		// Quoted string literals ('...', "...") and quoted identifiers (`...`).
+		if ch == '\'' || ch == '"' || ch == '`' {
+			quote := ch
 			sb.WriteByte(ch)
-		case ch == '?':
+			i++
+			closed := false
+			for i < len(query) {
+				b := query[i]
+				if (quote == '\'' || quote == '"') && b == '\\' {
+					if i+1 >= len(query) {
+						return "", nil, fmt.Errorf("%w: unclosed string literal", ErrNotReadOnly)
+					}
+					sb.WriteByte(b)
+					sb.WriteByte(query[i+1])
+					i += 2
+					continue
+				}
+				if b == quote {
+					sb.WriteByte(b)
+					i++
+					if i < len(query) && query[i] == quote {
+						sb.WriteByte(query[i])
+						i++
+						continue
+					}
+					closed = true
+					break
+				}
+				sb.WriteByte(b)
+				i++
+			}
+			if !closed {
+				return "", nil, fmt.Errorf("%w: unclosed quoted literal", ErrNotReadOnly)
+			}
+			tokens = append(tokens, sqlToken{kind: tokLiteral, depth: depth})
+			continue
+		}
+
+		if ch == ';' {
+			afterSemi = true
+			sb.WriteByte(ch)
+			i++
+			continue
+		}
+
+		if ch == '?' {
 			if ai >= len(args) {
 				return "", nil, fmt.Errorf("starrocksx: the query has more ? than arguments (%d)", len(args))
 			}
 			out = append(out, args[ai])
 			ai++
-			sb.WriteByte(ch)
-		case ch == ':' && strings.HasPrefix(query[i:], ":tenant") && (i+7 == len(query) || !isWord(query[i+7])):
-			out = append(out, c.tenant)
 			sb.WriteByte('?')
-			i += 6
-		default:
-			sb.WriteByte(ch)
+			i++
+			tokens = append(tokens, sqlToken{kind: tokSymbol, text: "?", depth: depth})
+			continue
 		}
+
+		if ch == ':' {
+			if strings.HasPrefix(query[i:], ":tenant") && (i+7 == len(query) || !isWord(query[i+7])) && (i == 0 || query[i-1] != ':') {
+				out = append(out, c.tenant)
+				tenants++
+				sb.WriteByte('?')
+				i += 7
+				tokens = append(tokens, sqlToken{kind: tokSymbol, text: "?", depth: depth})
+				continue
+			}
+			sb.WriteByte(ch)
+			i++
+			tokens = append(tokens, sqlToken{kind: tokSymbol, text: ":", depth: depth})
+			continue
+		}
+
+		switch ch {
+		case '(':
+			tokens = append(tokens, sqlToken{kind: tokSymbol, text: "(", depth: depth})
+			depth++
+			sb.WriteByte(ch)
+			i++
+			continue
+		case ')':
+			if depth == 0 {
+				return "", nil, fmt.Errorf("%w: unexpected ')'", ErrNotReadOnly)
+			}
+			depth--
+			tokens = append(tokens, sqlToken{kind: tokSymbol, text: ")", depth: depth})
+			sb.WriteByte(ch)
+			i++
+			continue
+		case ',':
+			tokens = append(tokens, sqlToken{kind: tokSymbol, text: ",", depth: depth})
+			sb.WriteByte(ch)
+			i++
+			continue
+		}
+
+		if isWord(ch) {
+			start := i
+			for i < len(query) && isWord(query[i]) {
+				i++
+			}
+			w := query[start:i]
+			sb.WriteString(w)
+			tokens = append(tokens, sqlToken{kind: tokWord, text: strings.ToUpper(w), depth: depth})
+			continue
+		}
+
+		sb.WriteByte(ch)
+		i++
+	}
+
+	if depth != 0 || !isReadOnlySelect(tokens) {
+		return "", nil, ErrNotReadOnly
+	}
+	if tenants == 0 {
+		return "", nil, ErrNoTenant
 	}
 	if ai != len(args) {
 		return "", nil, fmt.Errorf("starrocksx: the query has %d ? but %d arguments", ai, len(args))
 	}
 	return sb.String(), out, nil
+}
+
+func isReadOnlySelect(tokens []sqlToken) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	for i, tok := range tokens {
+		if tok.kind != tokWord {
+			continue
+		}
+		if tok.text == "INTO" && i+1 < len(tokens) && tokens[i+1].kind == tokWord &&
+			(tokens[i+1].text == "OUTFILE" || tokens[i+1].text == "DUMPFILE") {
+			return false
+		}
+		if tok.depth == 0 {
+			switch tok.text {
+			case "INSERT", "UPDATE", "DELETE", "REPLACE", "DROP", "ALTER", "TRUNCATE",
+				"CREATE", "RENAME", "GRANT", "REVOKE", "CALL", "LOAD", "SET", "USE", "HANDLER", "DO":
+				return false
+			}
+		}
+	}
+
+	i := 0
+	for i < len(tokens) && tokens[i].kind == tokSymbol && tokens[i].text == "(" {
+		i++
+	}
+	if i >= len(tokens) || tokens[i].kind != tokWord {
+		return false
+	}
+	switch tokens[i].text {
+	case "SELECT":
+		return true
+	case "WITH":
+		baseDepth := tokens[i].depth
+		// Walk top-level CTE definitions: after each `AS ( ... )`, a comma
+		// continues to the next CTE; otherwise the main query must begin with SELECT.
+		for j := i + 1; j < len(tokens); j++ {
+			if tokens[j].depth != baseDepth {
+				continue
+			}
+			if tokens[j].kind == tokWord && tokens[j].text == "AS" {
+				// Advance past the CTE body `(...)` at baseDepth.
+				k := j + 1
+				if k >= len(tokens) || tokens[k].kind != tokSymbol || tokens[k].text != "(" {
+					return false
+				}
+				for k++; k < len(tokens); k++ {
+					if tokens[k].depth == baseDepth && tokens[k].kind == tokSymbol && tokens[k].text == ")" {
+						break
+					}
+				}
+				if k >= len(tokens) {
+					return false
+				}
+				next := k + 1
+				if next < len(tokens) && tokens[next].depth == baseDepth && tokens[next].kind == tokSymbol && tokens[next].text == "," {
+					j = next
+					continue
+				}
+				for next < len(tokens) && tokens[next].kind == tokSymbol && tokens[next].text == "(" {
+					next++
+				}
+				return next < len(tokens) && tokens[next].kind == tokWord && tokens[next].text == "SELECT"
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 func isWord(b byte) bool {

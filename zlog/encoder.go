@@ -1,6 +1,9 @@
 package zlog
 
 import (
+	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,5 +136,27 @@ func jsonEncoderConfig() zapcore.EncoderConfig {
 		// machine or the flags the binary was built with.
 		EncodeCaller:   zapcore.ShortCallerEncoder,
 		EncodeDuration: zapcore.StringDurationEncoder,
+		NewReflectedEncoder: func(w io.Writer) zapcore.ReflectedEncoder {
+			enc := json.NewEncoder(w)
+			enc.SetEscapeHTML(false) // as zap's own does
+			return reflectedEncoder{enc}
+		},
+	}
+}
+
+// reflectedEncoder writes the values zap has no typed field for. zap recovers
+// from an Error or a String that panics, but not from a MarshalJSON.
+type reflectedEncoder struct{ enc *json.Encoder }
+
+func (e reflectedEncoder) Encode(v any) (err error) {
+	defer panicToError(&err)
+	return e.enc.Encode(v)
+}
+
+// panicToError makes the panic of a value that is being written an error, in
+// the words zap has for it. zap adds the error to the record as "<key>Error".
+func panicToError(err *error) {
+	if r := recover(); r != nil {
+		*err = fmt.Errorf("PANIC=%v", r)
 	}
 }

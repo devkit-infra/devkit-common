@@ -25,7 +25,6 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
-	"gorm.io/plugin/opentelemetry/tracing"
 
 	"github.com/sezznaw/devkit-common/config"
 	"github.com/sezznaw/devkit-common/zlog"
@@ -273,8 +272,9 @@ func Open(ctx context.Context, t Target, cfg Config) (*gorm.DB, error) {
 	if t.Addr == "" || t.DB == "" || t.User == "" {
 		return nil, fmt.Errorf("mysqlx: target is incomplete: addr=%q db=%q user=%q", t.Addr, t.DB, t.User)
 	}
+	log := newLogger(cfg)
 	db, err := gorm.Open(mysql.Open(t.DSN()), &gorm.Config{
-		Logger:                 newLogger(cfg),
+		Logger:                 log,
 		SkipDefaultTransaction: true, // one statement is one statement; transactions are explicit
 		PrepareStmt:            false,
 		// Times go in and come out as UTC, see the DSN.
@@ -297,10 +297,11 @@ func Open(ctx context.Context, t Target, cfg Config) (*gorm.DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("mysqlx: ping %s/%s as %s: %w%s", t.Addr, t.DB, t.User, err, hint)
 	}
-	if err := db.Use(tracing.NewPlugin(tracing.WithoutMetrics(), tracing.WithoutQueryVariables())); err != nil {
+	if err := traceStatements(db); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("mysqlx: tracing: %w", err)
 	}
+	log.opened()
 	return db, nil
 }
 
@@ -308,6 +309,9 @@ func Open(ctx context.Context, t Target, cfg Config) (*gorm.DB, error) {
 func Close(db *gorm.DB) error {
 	if db == nil {
 		return nil
+	}
+	if l, ok := db.Logger.(*zlogger); ok {
+		l.closed()
 	}
 	sqlDB, err := db.DB()
 	if err != nil {
@@ -384,7 +388,7 @@ func nonZero(v, def int) int {
 //
 // No record carries a bound value: the statement keeps its placeholders
 // (values) and MySQL's error text loses the value it quotes (maskValues).
-// The same rule as the tracing plugin's WithoutQueryVariables. Bound values
+// The same rule holds for the spans (traceStatements). Bound values
 // are a callback's signed body, a payer's name, a phone number, an
 // authenticator seed; a failed statement is logged at error in every
 // environment.
@@ -392,11 +396,25 @@ type zlogger struct {
 	slow time.Duration
 	// values: mysql.log_values, honoured on a developer's machine only.
 	values bool
+	// counted: this handle is one of recorderValues.
+	counted atomic.Bool
 }
 
 // recorderValues tells GORM's recorder logger (below) to keep the bound
-// values: set by a handle opened with an effective mysql.log_values.
-var recorderValues atomic.Bool
+// values: how many handles with an effective mysql.log_values are open.
+var recorderValues atomic.Int32
+
+func (l *zlogger) opened() {
+	if l.values && l.counted.CompareAndSwap(false, true) {
+		recorderValues.Add(1)
+	}
+}
+
+func (l *zlogger) closed() {
+	if l.counted.CompareAndSwap(true, false) {
+		recorderValues.Add(-1)
+	}
+}
 
 // GORM does not use the handle's logger for Raw(...).Scan / Model(...).Scan:
 // it swaps in its own recorder, whose ParamsFilter is this package-level
@@ -408,7 +426,7 @@ var recorderValues atomic.Bool
 // handles opened and used side by side.
 func init() {
 	logger.RecorderParamsFilter = func(_ context.Context, sql string, params ...any) (string, []any) {
-		if recorderValues.Load() {
+		if recorderValues.Load() > 0 {
 			return sql, params
 		}
 		return sql, nil
@@ -421,7 +439,6 @@ func newLogger(cfg Config) *zlogger {
 	if cfg.LogValues {
 		if config.IsLocal() && !inTakeover() {
 			l.values = true
-			recorderValues.Store(true)
 			zlog.Warn("mysql.log_values is on: SQL records carry the bound values")
 		} else {
 			zlog.Warn("mysql.log_values is ignored outside the local environment: bound values carry personal data and secrets")
@@ -451,20 +468,33 @@ var valueInError = []struct {
 	{regexp.MustCompile(`(?s)Truncated incorrect (\w+) value: '.*'`), "Truncated incorrect $1 value: '?'"},
 }
 
-// maskValues is err for the log: when it is (or wraps) an error of the
-// MySQL server, the same text with the values the server quoted replaced by
-// "?". Only the logged copy: the caller keeps the driver's error, which code
-// matches on (errors.As for the number, the text for the key).
+// MaskValues is text with the values MySQL quotes in its error messages
+// replaced by "?": "Duplicate entry '?' for key 'member.uk_phone'". It is for
+// code that writes an error where others read it (a log, a span, an answer to
+// another service) and has only its text, the type being lost on the way. The
+// error a caller handles stays as it is: code matches on it.
+func MaskValues(text string) string {
+	for _, v := range valueInError {
+		text = v.re.ReplaceAllString(text, v.with)
+	}
+	return text
+}
+
+// maskValues is err for the log and the spans: when it is (or wraps) an error
+// of the MySQL server, the same text without the values the server quoted.
+// Only a copy: the caller keeps the driver's error, which code matches on
+// (errors.As for the number, the text for the key).
 func maskValues(err error) error {
 	var me *gomysql.MySQLError
 	if !errors.As(err, &me) {
 		return err
 	}
-	msg := err.Error()
-	for _, v := range valueInError {
-		msg = v.re.ReplaceAllString(msg, v.with)
+	if err == error(me) { // not wrapped: the copy is of the same type, which a span names
+		masked := *me
+		masked.Message = MaskValues(me.Message)
+		return &masked
 	}
-	return errors.New(msg)
+	return errors.New(MaskValues(err.Error()))
 }
 
 func (l *zlogger) LogMode(logger.LogLevel) logger.Interface { return l }

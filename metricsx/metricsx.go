@@ -60,6 +60,9 @@ func (c Config) ListenAddr() (string, error) {
 // Registry holds every metric of the process. Packages register their own
 // collectors with it (promauto.With(Registry)); the default Prometheus
 // registry is not used, so a library that registers there is not served.
+//
+// Read-only after package initialization: register collectors on Registry,
+// never reassign it.
 var Registry = func() *prometheus.Registry {
 	r := prometheus.NewRegistry()
 	r.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
@@ -68,10 +71,18 @@ var Registry = func() *prometheus.Registry {
 
 // DurationBuckets are the latency buckets of every duration histogram, 1ms
 // to 10s: what a request, a query or a command to a cache takes.
+//
+// Read-only after package initialization: never reassign or mutate elements of
+// DurationBuckets (histograms constructed at init already reference it).
 var DurationBuckets = []float64{.001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10}
 
-// The request metrics. The middlewares in kitexx and hertzx record them;
-// `code` is the business code of a BizStatusError, "ok", or "error".
+// Built-in Prometheus collectors registered on Registry at package init. The
+// middlewares and infrastructure clients in kitexx, hertzx, httpx, webhookx,
+// s3x, kafkax, delayx, redisx, and starrocksx record into them; `code` on RPC
+// metrics is the business code of a BizStatusError, "ok", or "error".
+//
+// Every exported collector variable below is read-only after package
+// initialization: record observations on it, never reassign it.
 var (
 	RPCServerRequests = promauto.With(Registry).NewCounterVec(prometheus.CounterOpts{
 		Name: "rpc_server_requests_total", Help: "RPC requests handled, by method and result code.",
