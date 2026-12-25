@@ -20,14 +20,17 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/sezznaw/devkit-common/config"
+	"github.com/sezznaw/devkit-common/zlog"
 )
 
 // Realm is the kind of principal a token stands for. Each gateway accepts
@@ -261,6 +264,16 @@ type Issuer struct {
 	now  func() time.Time
 }
 
+var defaultIssuerWarnOnce sync.Once
+
+func warnDefaultIssuer(cfg Config) {
+	if cfg.Issuer == "" && !config.IsLocal() {
+		defaultIssuerWarnOnce.Do(func() {
+			zlog.Warn("auth.issuer is not set; using legacy default \"sportsbook\" — set auth.issuer explicitly in conf/<env>.yaml so projects do not share an issuer")
+		})
+	}
+}
+
 // NewIssuer builds the Issuer of the authentication service.
 func NewIssuer(cfg Config, rdb *redis.Client) (*Issuer, error) {
 	if err := cfg.Validate(false); err != nil {
@@ -269,6 +282,7 @@ func NewIssuer(cfg Config, rdb *redis.Client) (*Issuer, error) {
 	if rdb == nil {
 		return nil, fmt.Errorf("authx: the issuer needs Redis (redis.enabled) for sessions")
 	}
+	warnDefaultIssuer(cfg)
 	k, _ := loadKeys(cfg) // Validate read them already
 	return &Issuer{cfg: cfg, keys: k, rdb: rdb, now: time.Now}, nil
 }
@@ -317,24 +331,68 @@ type refreshRecord struct {
 	SID   string `json:"sid"`
 }
 
+// loginSingleScript atomically ends every previous session of the principal
+// (recording ReasonReplaced when not already ended) and installs the new sid,
+// so two concurrent logins of a single-session realm cannot both survive.
+var loginSingleScript = redis.NewScript(`
+local sessKey = KEYS[1]
+local setKey  = KEYS[2]
+local alivePrefix = ARGV[1]
+local endedPrefix = ARGV[2]
+local newSid = ARGV[3]
+local uid    = ARGV[4]
+local ttlMs  = tonumber(ARGV[5])
+local reason = ARGV[6]
+
+local seen = {}
+local function kill(sid)
+  if sid and sid ~= "" and sid ~= newSid and not seen[sid] then
+    seen[sid] = true
+    redis.call("del", alivePrefix .. sid)
+    if reason ~= "" then
+      redis.call("set", endedPrefix .. sid, reason, "nx", "px", ttlMs)
+    end
+  end
+end
+
+kill(redis.call("get", sessKey))
+for _, sid in ipairs(redis.call("smembers", setKey)) do
+  kill(sid)
+end
+redis.call("del", setKey)
+redis.call("set", sessKey, newSid, "px", ttlMs)
+redis.call("sadd", setKey, newSid)
+redis.call("pexpire", setKey, ttlMs)
+redis.call("set", alivePrefix .. newSid, uid, "px", ttlMs)
+return 1`)
+
+var clearCurrentSessionScript = redis.NewScript(`
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("del", KEYS[1])
+end
+return 0`)
+
 // Login starts a session for a principal whose credentials the caller has
 // already verified, and returns its tokens. With single_session the
-// previous session of the principal ends.
+// previous session of the principal ends atomically.
 func (i *Issuer) Login(ctx context.Context, realm Realm, uid int64) (Tokens, error) {
 	sid := randomID(16)
+	ttl := i.cfg.RefreshTTL.Or(defaultRefreshTTL)
 	if i.cfg.singleSession() {
-		if old, err := i.rdb.Get(ctx, keySession(realm, uid)).Result(); err == nil && old != "" {
-			if err := i.endSession(ctx, old, ReasonReplaced); err != nil {
-				return Tokens{}, err
-			}
-			i.rdb.SRem(ctx, keySessionSet(realm, uid), old)
+		err := loginSingleScript.Run(ctx, i.rdb,
+			[]string{keySession(realm, uid), keySessionSet(realm, uid)},
+			"auth:sid:", "auth:ended:", sid, strconv.FormatInt(uid, 10), ttl.Milliseconds(), ReasonReplaced,
+		).Err()
+		if err != nil {
+			return Tokens{}, fmt.Errorf("authx: start session: %w", err)
 		}
+		return i.issue(ctx, realm, uid, sid)
 	}
 	pipe := i.rdb.TxPipeline()
-	pipe.Set(ctx, keySession(realm, uid), sid, i.cfg.RefreshTTL.Or(defaultRefreshTTL))
+	pipe.Set(ctx, keySession(realm, uid), sid, ttl)
 	pipe.SAdd(ctx, keySessionSet(realm, uid), sid)
-	pipe.Expire(ctx, keySessionSet(realm, uid), i.cfg.RefreshTTL.Or(defaultRefreshTTL))
-	pipe.Set(ctx, keySessionAlive(sid), strconv.FormatInt(uid, 10), i.cfg.RefreshTTL.Or(defaultRefreshTTL))
+	pipe.Expire(ctx, keySessionSet(realm, uid), ttl)
+	pipe.Set(ctx, keySessionAlive(sid), strconv.FormatInt(uid, 10), ttl)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return Tokens{}, fmt.Errorf("authx: start session: %w", err)
 	}
@@ -382,10 +440,16 @@ func (i *Issuer) Refresh(ctx context.Context, refreshToken string) (Tokens, erro
 	h := hashToken(refreshToken)
 	raw, err := i.rdb.Get(ctx, keyRefresh(h)).Result()
 	if errors.Is(err, redis.Nil) {
-		if used, _ := i.rdb.Get(ctx, keyUsed(h)).Result(); used != "" {
+		used, uerr := i.rdb.Get(ctx, keyUsed(h)).Result()
+		if uerr != nil && !errors.Is(uerr, redis.Nil) {
+			return Tokens{}, fmt.Errorf("authx: refresh replay check: %w", uerr)
+		}
+		if used != "" {
 			var rec refreshRecord
 			if json.Unmarshal([]byte(used), &rec) == nil {
-				_ = i.RevokeAll(ctx, rec.Realm, rec.UID, ReasonRefreshReplayed)
+				if rerr := i.RevokeAll(ctx, rec.Realm, rec.UID, ReasonRefreshReplayed); rerr != nil {
+					return Tokens{}, rerr
+				}
 			}
 			return Tokens{}, ErrRefreshReplayed
 		}
@@ -398,43 +462,94 @@ func (i *Issuer) Refresh(ctx context.Context, refreshToken string) (Tokens, erro
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 		return Tokens{}, ErrRefreshInvalid
 	}
-	// The session must still be alive (not logged out, not replaced).
-	if alive, _ := i.rdb.Exists(ctx, keySessionAlive(rec.SID)).Result(); alive == 0 {
-		i.rdb.Del(ctx, keyRefresh(h))
+	// The session must still be alive (not logged out, not replaced). A Redis
+	// error is returned as-is without touching the refresh token.
+	alive, err := i.rdb.Exists(ctx, keySessionAlive(rec.SID)).Result()
+	if err != nil {
+		return Tokens{}, fmt.Errorf("authx: session check: %w", err)
+	}
+	if alive == 0 {
+		_ = i.rdb.Del(ctx, keyRefresh(h)).Err()
 		return Tokens{}, revoked(ctx, i.rdb, rec.SID)
 	}
+	ttl := i.cfg.RefreshTTL.Or(defaultRefreshTTL)
 	pipe := i.rdb.TxPipeline()
 	pipe.Del(ctx, keyRefresh(h))
-	pipe.Set(ctx, keyUsed(h), raw, i.cfg.RefreshTTL.Or(defaultRefreshTTL))
+	pipe.Set(ctx, keyUsed(h), raw, ttl)
+	// Extend the session's alive marker and index to match the newly issued refresh token's life.
+	pipe.Expire(ctx, keySessionAlive(rec.SID), ttl)
+	pipe.Expire(ctx, keySessionSet(rec.Realm, rec.UID), ttl)
+	pipe.Expire(ctx, keySession(rec.Realm, rec.UID), ttl)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return Tokens{}, fmt.Errorf("authx: rotate: %w", err)
 	}
 	return i.issue(ctx, rec.Realm, rec.UID, rec.SID)
 }
 
-// Logout ends the session the refresh token belongs to and blacklists the
-// access token (jti) until it would have expired. Idempotent.
+// Logout ends the session the refresh or access token belongs to and
+// blacklists the access token (jti) until it would have expired. Idempotent.
 func (i *Issuer) Logout(ctx context.Context, refreshToken, accessToken string) error {
-	h := hashToken(refreshToken)
-	raw, err := i.rdb.Get(ctx, keyRefresh(h)).Result()
-	if err == nil {
-		var rec refreshRecord
-		if json.Unmarshal([]byte(raw), &rec) == nil {
-			if err := i.endSession(ctx, rec.SID, ReasonLogout); err != nil {
-				return err
+	var target refreshRecord
+	haveTarget := false
+
+	if refreshToken != "" {
+		h := hashToken(refreshToken)
+		raw, err := i.rdb.Get(ctx, keyRefresh(h)).Result()
+		switch {
+		case err == nil:
+			if json.Unmarshal([]byte(raw), &target) == nil && target.SID != "" {
+				haveTarget = true
 			}
-			cur, _ := i.rdb.Get(ctx, keySession(rec.Realm, rec.UID)).Result()
-			if cur == rec.SID {
-				i.rdb.Del(ctx, keySession(rec.Realm, rec.UID))
+			if derr := i.rdb.Del(ctx, keyRefresh(h)).Err(); derr != nil {
+				return fmt.Errorf("authx: delete refresh token: %w", derr)
 			}
-			i.rdb.SRem(ctx, keySessionSet(rec.Realm, rec.UID), rec.SID)
+		case errors.Is(err, redis.Nil):
+			// Another tab may have rotated this refresh token already: check retired record.
+			used, uerr := i.rdb.Get(ctx, keyUsed(h)).Result()
+			if uerr != nil && !errors.Is(uerr, redis.Nil) {
+				return fmt.Errorf("authx: logout lookup: %w", uerr)
+			}
+			if used != "" && json.Unmarshal([]byte(used), &target) == nil && target.SID != "" {
+				haveTarget = true
+			}
+		default:
+			return fmt.Errorf("authx: logout lookup: %w", err)
 		}
-		i.rdb.Del(ctx, keyRefresh(h))
 	}
+
+	var parsed *claims
 	if accessToken != "" {
-		if c, err := parse(i.keys, i.cfg.issuer(), accessToken); err == nil && c.ExpiresAt != nil {
-			if ttl := time.Until(c.ExpiresAt.Time); ttl > 0 {
-				i.rdb.Set(ctx, keyBlacklist(c.ID), "1", ttl)
+		if c, err := parse(i.keys, i.cfg.issuer(), accessToken, jwt.WithoutClaimsValidation()); err == nil {
+			// Verify issuer manually when using WithoutClaimsValidation (so an access token that just expired still names its session).
+			if iss, _ := c.GetIssuer(); iss == i.cfg.issuer() {
+				parsed = c
+				if !haveTarget && c.SID != "" {
+					uid, _ := strconv.ParseInt(c.Subject, 10, 64)
+					target = refreshRecord{Realm: c.Realm, UID: uid, SID: c.SID}
+					haveTarget = true
+				}
+			}
+		}
+	}
+
+	if haveTarget {
+		if err := i.endSession(ctx, target.SID, ReasonLogout); err != nil {
+			return fmt.Errorf("authx: end session: %w", err)
+		}
+		if target.Realm != "" && target.UID > 0 {
+			if err := clearCurrentSessionScript.Run(ctx, i.rdb, []string{keySession(target.Realm, target.UID)}, target.SID).Err(); err != nil {
+				return fmt.Errorf("authx: clear current session: %w", err)
+			}
+			if err := i.rdb.SRem(ctx, keySessionSet(target.Realm, target.UID), target.SID).Err(); err != nil {
+				return fmt.Errorf("authx: remove session from set: %w", err)
+			}
+		}
+	}
+
+	if parsed != nil && parsed.ID != "" && parsed.ExpiresAt != nil {
+		if ttl := time.Until(parsed.ExpiresAt.Time); ttl > 0 {
+			if err := i.rdb.Set(ctx, keyBlacklist(parsed.ID), "1", ttl).Err(); err != nil {
+				return fmt.Errorf("authx: blacklist token: %w", err)
 			}
 		}
 	}
@@ -447,13 +562,26 @@ func (i *Issuer) Logout(ctx context.Context, refreshToken, accessToken string) e
 // (disabled, password_reset, ...); the gateway's 1005 answer carries it.
 // Empty means unknown.
 func (i *Issuer) RevokeAll(ctx context.Context, realm Realm, uid int64, reason string) error {
-	sids, _ := i.rdb.SMembers(ctx, keySessionSet(realm, uid)).Result()
+	sids, err := i.rdb.SMembers(ctx, keySessionSet(realm, uid)).Result()
+	if err != nil {
+		return fmt.Errorf("authx: list sessions: %w", err)
+	}
+	cur, err := i.rdb.Get(ctx, keySession(realm, uid)).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return fmt.Errorf("authx: read current session: %w", err)
+	}
+	if cur != "" && !slices.Contains(sids, cur) {
+		sids = append(sids, cur)
+	}
 	for _, sid := range sids {
 		if err := i.endSession(ctx, sid, reason); err != nil {
-			return err
+			return fmt.Errorf("authx: end session: %w", err)
 		}
 	}
-	return i.rdb.Del(ctx, keySession(realm, uid), keySessionSet(realm, uid)).Err()
+	if err := i.rdb.Del(ctx, keySession(realm, uid), keySessionSet(realm, uid)).Err(); err != nil {
+		return fmt.Errorf("authx: clear sessions: %w", err)
+	}
+	return nil
 }
 
 // endSession kills the session and records why, for as long as a refresh
@@ -519,6 +647,7 @@ func NewVerifier(cfg Config, rdb *redis.Client) (*Verifier, error) {
 	if rdb == nil {
 		return nil, fmt.Errorf("authx: the verifier needs Redis (redis.enabled) to check sessions")
 	}
+	warnDefaultIssuer(cfg)
 	k, _ := loadKeys(cfg) // Validate read them already
 	return &Verifier{cfg: cfg, keys: k, rdb: rdb}, nil
 }
