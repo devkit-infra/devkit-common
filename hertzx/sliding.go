@@ -3,9 +3,7 @@ package hertzx
 import (
 	"context"
 	"errors"
-	"os"
 	"strconv"
-	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
 
@@ -31,7 +29,7 @@ func SlidingLimitUser(ctx context.Context, _ *app.RequestContext) ([]string, err
 	if !ok {
 		return nil, ErrSlidingLimitUnauthenticated
 	}
-	return []string{strings.TrimSpace(os.Getenv(kitexx.TenantEnv)), string(kitexx.Realm(ctx)), strconv.FormatInt(uid, 10)}, nil
+	return []string{kitexx.TenantID(ctx), string(kitexx.Realm(ctx)), strconv.FormatInt(uid, 10)}, nil
 }
 
 // SlidingLimit is route middleware that applies limiter in addition to the

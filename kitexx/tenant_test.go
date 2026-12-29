@@ -2,10 +2,15 @@ package kitexx
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/bytedance/gopkg/cloud/metainfo"
+	"github.com/cloudwego/kitex/pkg/rpcinfo"
+	"github.com/redis/go-redis/v9"
 
+	"github.com/devkit-infra/devkit-common/authx"
 	"github.com/devkit-infra/devkit-common/tenantx"
 	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
 )
@@ -102,5 +107,103 @@ func TestTenantMode(t *testing.T) {
 	}
 	if (TenantConfig{Mode: TenantPerDeployment}).PerRequest() {
 		t.Error("the environment won over the section")
+	}
+}
+
+// Two tenants number their users independently: the same request_id from uid
+// 7 of two tenants must not answer the second with the first one's result.
+// Without a tenant the key is what it always was.
+func TestIdempotencyKeyIsPerTenant(t *testing.T) {
+	ctx := rpcinfo.NewCtxWithRPCInfo(context.Background(), rpcinfo.NewRPCInfo(rpcinfo.NewEndpointInfo("ser-api", "", nil, nil), rpcinfo.NewEndpointInfo("svc", "", nil, nil), rpcinfo.NewInvocation("svc", "DoIt"), nil, nil))
+	login := WithIdentity(ctx, authx.Identity{UID: 7, Realm: authx.RealmMember})
+	a, _ := tenantx.With(login, "tenant_a")
+	b, _ := tenantx.With(login, "tenant_b")
+
+	plain := idempotencyKey(login, "svc", "r1")
+	if !strings.HasPrefix(plain, "idem:svc:DoIt:u:member:7:") {
+		t.Fatalf("the key without a tenant changed: %s", plain)
+	}
+	ka, kb := idempotencyKey(a, "svc", "r1"), idempotencyKey(b, "svc", "r1")
+	if ka == kb || ka == plain || !strings.HasPrefix(ka, "idem:svc:DoIt:t:tenant_a:u:member:7:") {
+		t.Fatalf("keys: %s / %s / %s", ka, kb, plain)
+	}
+	// A call without a login (a service acting for a tenant) is scoped by tenant as well.
+	sa, _ := tenantx.With(ctx, "tenant_a")
+	sb, _ := tenantx.With(ctx, "tenant_b")
+	if x, y := idempotencyKey(sa, "svc", "r1"), idempotencyKey(sb, "svc", "r1"); x == y || !strings.HasPrefix(x, "idem:svc:DoIt:t:tenant_a:s:ser-api:") {
+		t.Fatalf("service keys: %s / %s", x, y)
+	}
+	if got := idempotencyKey(ctx, "svc", "r1"); !strings.HasPrefix(got, "idem:svc:DoIt:s:ser-api:") {
+		t.Fatalf("the service key without a tenant changed: %s", got)
+	}
+}
+
+// The login a call claims must be of the tenant the call names: identity:
+// checks the token's tenant, which the caller cannot write.
+func TestIdentityCheckComparesTheTenant(t *testing.T) {
+	zlogtest.Discard(t)
+	priv, pub, err := authx.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	t.Cleanup(func() { rdb.Close() })
+	iss, err := authx.NewIssuer(authx.Config{Enabled: true, Issuer: "shop", PrivateKey: priv}, rdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mw, err := IdentityCheck(IdentityConfig{Mode: IdentityEnforce, PublicKeys: []string{pub}, Issuer: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := 0
+	ep := mw(func(ctx context.Context, req, resp any) error { called++; return nil })
+
+	a, _ := tenantx.With(context.Background(), "tenant_a")
+	tokA, err := iss.Login(a, authx.RealmMember, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokNone, err := iss.Login(context.Background(), authx.RealmMember, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chk, _ := authx.NewTokenChecker([]string{pub}, "shop")
+	call := func(tenant, token string) (int32, bool) {
+		id, err := chk.Check(token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := callerCtx("ser-api", "Get")
+		if tenant != "" {
+			ctx, _ = tenantx.With(ctx, tenant)
+		}
+		ctx = WithToken(WithIdentity(ctx, id), token)
+		if err := ep(ctx, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		return bizCode(ctx, nil)
+	}
+	if code, refused := call("tenant_a", tokA.AccessToken); refused {
+		t.Fatalf("tenant_a's login in a call of tenant_a: code %d", code)
+	}
+	if code, refused := call("", tokNone.AccessToken); refused {
+		t.Fatalf("a login without a tenant in a call that names none: code %d", code)
+	}
+	if called != 2 {
+		t.Fatalf("handler calls: %d", called)
+	}
+	for name, c := range map[string][2]string{
+		"tenant_a's login in a call of tenant_b":          {"tenant_b", tokA.AccessToken},
+		"tenant_a's login in a call that names no tenant": {"", tokA.AccessToken},
+		"a login without a tenant in a call of tenant_a":  {"tenant_a", tokNone.AccessToken},
+	} {
+		if code, refused := call(c[0], c[1]); !refused || code != CodeUnauthenticated {
+			t.Errorf("%s: code %d refused %v, want %d", name, code, refused, CodeUnauthenticated)
+		}
+	}
+	if called != 2 {
+		t.Fatalf("the handler ran for a login of another tenant: %d calls", called)
 	}
 }

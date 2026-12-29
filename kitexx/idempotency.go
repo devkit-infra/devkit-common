@@ -20,6 +20,7 @@ import (
 
 	"github.com/devkit-infra/devkit-common/internal/lease"
 	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/tenantx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
 
@@ -349,8 +350,16 @@ func idempotencyKey(ctx context.Context, service, requestID string) string {
 	_, method, from := rpcNames(ctx)
 	sum := sha256.Sum256([]byte(requestID))
 	idHash := hex.EncodeToString(sum[:16])
-	if uid, ok := UID(ctx); ok {
-		return fmt.Sprintf("idem:%s:%s:u:%s:%d:%s", service, method, Realm(ctx), uid, idHash)
+	// Where requests name their tenant, a login is a uid of a realm of a
+	// tenant, and a caller acts for one tenant at a time: without the tenant
+	// in the key, the same request_id from uid 7 of two tenants would answer
+	// the second with the first one's result.
+	scope := ""
+	if tenant := tenantx.ID(ctx); tenant != "" {
+		scope = "t:" + tenant + ":"
 	}
-	return fmt.Sprintf("idem:%s:%s:s:%s:%s", service, method, from, idHash)
+	if uid, ok := UID(ctx); ok {
+		return fmt.Sprintf("idem:%s:%s:%su:%s:%d:%s", service, method, scope, Realm(ctx), uid, idHash)
+	}
+	return fmt.Sprintf("idem:%s:%s:%ss:%s:%s", service, method, scope, from, idHash)
 }

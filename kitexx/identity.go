@@ -15,6 +15,7 @@ import (
 
 	"github.com/devkit-infra/devkit-common/authx"
 	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/tenantx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
 
@@ -361,6 +362,9 @@ func IdentityCheck(cfg IdentityConfig) (endpoint.Middleware, error) {
 				result = "bad_token"
 			} else if strconv.FormatInt(id.UID, 10) != claimed || string(id.Realm) != string(Realm(ctx)) || id.SID != sessionID(ctx) {
 				result = "mismatch"
+			} else if id.Tenant != tenantx.ID(ctx) {
+				// a real login, of another tenant than the one the call names (or of none, or a tenant's where calls name none)
+				result = "tenant_mismatch"
 			} else if fromGateway && Realm(ctx) != gatewayRealm {
 				// a valid login, but not one this gateway logs in (a member's token through the back office, or the reverse)
 				result, decides = "realm_mismatch", requireLogin
