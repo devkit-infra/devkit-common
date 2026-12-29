@@ -966,7 +966,9 @@ log / enforce（拒绝，1007）；没写时取环境变量 `SERVICE_IDENTITY`�
 
 ### 存活与就绪探针
 
-指标监听端口（`metrics.enabled: true`）和 `hertzx.New` 创建的 HTTP 服务都提供 `/healthz` 和 `/readyz`。
+`/healthz` 和 `/readyz` 由指标监听端口提供（`metrics.enabled: true`，端口默认 9091，可用 `metrics.addr` 修改），
+RPC 服务和 HTTP 服务都一样。服务自己的端口（`service.addr`）不提供：网关对外的端口不会把依赖的状态说出去，
+服务自己注册了同名路由的也照常可用。没有打开 `metrics.enabled` 时没有探针接口。
 
 - `/healthz` 表示存活，从不访问外部服务。启动期间、服务期间和退出期间都返回 200，直到全部退出钩子执行完毕。
 - `/readyz` 表示就绪。服务开始监听并完成注册之前，以及收到终止信号之后，返回 503。正常服务期间，
@@ -974,7 +976,7 @@ log / enforce（拒绝，1007）；没写时取环境变量 `SERVICE_IDENTITY`�
 - Kafka 也会被检查，但默认情况下 Kafka 故障只会在响应中标记为 `degraded`，服务仍保持就绪。
   如果服务离开 Kafka 就无法工作，设置 `kafka.critical: true`，此时 Kafka 故障会让 `/readyz` 返回 503。
 
-HTTP 探针是框架保留的路径，不经过登录、限流、租户和客户端检查。`rt.Health()` 向 HTTP 适配层提供生命周期状态。
+`rt.Health()` 是两个探针背后的生命周期状态；HTTP 服务开始监听和开始退出时，`hertzx` 向它报告。
 `metricsx.SetProbeHandlers` 把该状态接到指标监听端口，`metricsx` 因此不需要依赖 `kitexx`。
 
 退出时，就绪探针先于注销变为失败。随后服务继续提供服务 `shutdown.deregister_wait`，未启用 Nacos 或从 Nacos 注销失败时也会等待。
@@ -986,7 +988,7 @@ kafka:
   critical: false   # true：Kafka 无响应时 /readyz 返回 503
 ```
 
-RPC 服务的 Kubernetes 示例。HTTP 服务可以使用相同配置，也可以让探针访问其 `service.addr` 端口：
+Kubernetes 示例。RPC 服务和 HTTP 服务相同：探针指向指标端口，不能指向 `service.addr`，那个端口不提供这两个路径：
 
 ```yaml
 spec:

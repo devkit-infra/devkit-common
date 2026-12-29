@@ -1504,8 +1504,12 @@ A back-office gateway records who did what: `hertzx.Audit(h, openAPI, sink)` (in
 
 ### Liveness and readiness probes
 
-Both the metrics listener (`metrics.enabled: true`) and the HTTP server created
-by `hertzx.New` serve `/healthz` and `/readyz`.
+The metrics listener (`metrics.enabled: true`, port 9091 unless `metrics.addr`
+says otherwise) serves `/healthz` and `/readyz`, for an RPC service and for an
+HTTP service alike. The service's own port (`service.addr`) does not: a
+gateway's public port never answers with the state of its dependencies, and a
+service that has routes of these names keeps them. Without
+`metrics.enabled` there are no probe endpoints.
 
 - `/healthz` reports liveness and never contacts external services. It returns
   200 during startup, while serving and while shutting down, until every
@@ -1519,9 +1523,9 @@ by `hertzx.New` serve `/healthz` and `/readyz`.
   `kafka.critical: true` when the service cannot serve without Kafka: then a
   Kafka failure returns 503.
 
-The HTTP probes are reserved framework paths and bypass login, rate limiting,
-tenant and client checks. `rt.Health()` exposes the lifecycle state to the HTTP
-adapter. `metricsx.SetProbeHandlers` connects that state to the metrics listener
+`rt.Health()` is the lifecycle state behind both probes; `hertzx` reports to
+it when the HTTP server listens and when it begins to stop.
+`metricsx.SetProbeHandlers` connects that state to the metrics listener
 without making `metricsx` depend on `kitexx`.
 
 On shutdown, readiness fails before deregistration. The service then keeps
@@ -1534,8 +1538,9 @@ kafka:
   critical: false   # true: /readyz returns 503 when Kafka does not answer
 ```
 
-Kubernetes example for an RPC service. An HTTP service can use the same
-configuration, or point the probes at its `service.addr` port:
+Kubernetes example. It is the same for an RPC service and an HTTP service: the
+probes point at the metrics port, never at `service.addr`, where these paths
+are not served:
 
 ```yaml
 spec:

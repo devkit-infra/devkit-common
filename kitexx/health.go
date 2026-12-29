@@ -31,8 +31,9 @@ const (
 	healthStopped
 )
 
-// Health is the lifecycle state behind /healthz and /readyz. kitexx and
-// hertzx share one instance per Runtime.
+// Health is the lifecycle state behind /healthz and /readyz, which the
+// metrics listener serves. kitexx and hertzx report to one instance per
+// Runtime; neither serves the probes on the service's own port.
 type Health struct {
 	mu             sync.Mutex
 	state          healthState
@@ -234,8 +235,8 @@ func stateName(s healthState) string {
 	}
 }
 
-// ProbeResponse is the status and body of a probe, shared by the metrics
-// listener and the HTTP server.
+// ProbeResponse is the status and body of a probe, as the metrics listener
+// answers it.
 type ProbeResponse struct {
 	Code        int
 	ContentType string
@@ -258,8 +259,8 @@ func (h *Health) Live() ProbeResponse {
 	return ProbeResponse{Code: http.StatusOK, ContentType: "text/plain; charset=utf-8", Body: []byte("ok")}
 }
 
-// Check runs the readiness checks. Error details are not returned: the HTTP
-// endpoint is public.
+// Check runs the readiness checks. Error details are not returned: the
+// endpoint needs no login.
 func (h *Health) Check(parent context.Context) ProbeResponse {
 	if parent == nil {
 		parent = context.Background()
