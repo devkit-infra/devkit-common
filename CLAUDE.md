@@ -176,7 +176,13 @@ same way.
   listens and registers, and from the first termination signal. `kitexx.Run`
   only observes signals alongside Kitex's own handler and unsubscribes after
   the first one, so Kitex still stops the server and a second Ctrl-C still
-  kills the process. The metrics listener closes after every other shutdown
+  kills the process. `Runtime.Run` watches for a signal during start-up
+  (`signalContext` with `health.BeginShutdown`) and hands over to Kitex with
+  `stop()` followed by `health.Draining()`: `stop()` waits for the watching
+  goroutine, which may hold a signal it has taken out of the channel and not
+  reported yet (`TestStartupSignalIsNotLostAtTheHandoff`); without the wait
+  the server started with the signal already consumed, never ready and never
+  stopping. The metrics listener closes after every other shutdown
   hook; `metricsx` receives the probe handlers through `SetProbeHandlers` and
   imports no other devkit-common package.
 

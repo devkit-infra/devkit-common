@@ -477,3 +477,51 @@ func TestStartupSignalMarksDraining(t *testing.T) {
 		t.Fatal("startup signal did not mark the instance draining")
 	}
 }
+
+// The goroutine that watches for the start-up signal takes the signal out of
+// its channel and then says so. Releasing the watch between the two returned
+// at once: Runtime.Run asked health.Draining(), was told no and started the
+// server with the signal already consumed.
+func TestStartupSignalIsNotLostAtTheHandoff(t *testing.T) {
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGTERM)
+	defer signal.Stop(guard)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var marked atomic.Bool
+	_, stop := signalContext(context.Background(), func() {
+		close(entered) // the signal has left the channel
+		<-release
+		marked.Store(true)
+	})
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the signal did not arrive")
+	}
+
+	stopped := make(chan bool, 1)
+	go func() {
+		stop()
+		stopped <- marked.Load()
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("stop returned while the signal it had taken was not reported yet")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case seen := <-stopped:
+		if !seen {
+			t.Fatal("stop returned before the signal was reported")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stop did not return")
+	}
+	stop() // a second call returns
+}

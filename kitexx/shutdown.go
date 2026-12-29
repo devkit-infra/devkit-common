@@ -258,7 +258,9 @@ func signalContext(parent context.Context, onSignal func()) (context.Context, co
 	ctx, cancel := context.WithCancel(parent)
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, sigs...)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		defer signal.Stop(ch)
 		select {
 		case <-ch:
@@ -270,12 +272,19 @@ func signalContext(parent context.Context, onSignal func()) (context.Context, co
 	}()
 	return ctx, func() {
 		signal.Stop(ch)
-		// A signal delivered just before the handoff must not be lost.
+		cancel()
+		// A signal delivered just before the handoff must not be lost, and
+		// there are two places it can be. The goroutine may have taken it out
+		// of ch and not have called onSignal yet: wait for the goroutine, or
+		// the caller that asks "was there a signal?" right after this returns
+		// is told no, starts the server, and the signal is gone (Kitex never
+		// sees it, the instance never becomes ready and never stops). Or it
+		// is still in ch, when the goroutine left through ctx.Done.
+		<-done
 		select {
 		case <-ch:
 			onSignal()
 		default:
 		}
-		cancel()
 	}
 }
