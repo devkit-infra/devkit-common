@@ -444,6 +444,61 @@ Write: func(ctx context.Context, tx *gorm.DB, batch redisx.StatBatch) error {
 },
 ```
 
+### 滑动窗口限流：`redisx.SlidingLimiter`
+
+`redisx.SlidingLimiter` 可按任意维度组合限流，例如租户加用户、账号名或资源 ID。
+在 `app.Setup` 中创建一次（需要 `redis.enabled: true`）。它是可选功能，与
+`hertzx.Guard` 现有的按 IP 固定窗口限流同时生效。
+
+```go
+limiter, err := redisx.NewSlidingLimiter(rt.Redis, redisx.SlidingLimiterOptions{
+    Name:          "generate",
+    Window:        time.Minute,
+    Limit:         10,
+    FailurePolicy: redisx.FailClosed, // 默认值；也可设为 redisx.FailOpen
+})
+if err != nil {
+    return err
+}
+
+// handler 或 repo
+res, err := limiter.Allow(ctx, kitexx.TenantID(ctx), strconv.FormatInt(uid, 10))
+if err != nil {
+    // fail-closed 下 Redis 故障，或输入、上下文无效。
+    return err
+}
+if !res.Allowed {
+    // 等待 res.RetryAfterSeconds 秒后重试。
+}
+// res.Remaining：该键剩余可发起的请求数。
+```
+
+- 每个被接受的请求都记录在 Redis 有序集合中。一个 Lua 脚本读取 Redis 服务端的 `TIME`，删除超出 `Window` 的记录，并在剩余记录少于 `Limit` 时记录本次请求。因此所有副本使用同一时钟和同一计数。被拒绝的请求不会被记录。
+- `Allow` 接收一个或多个维度。各维度按长度编码，不同组合彼此区分。使用账号名前请先规范化（例如去除首尾空格并转为小写）。服务面向多个租户时，请把租户加入维度。
+- 每次调用只使用一个键 `sliding:{<sha256>}`，其哈希标签使键分散到 Redis Cluster 的各个槽。键在 `Window` 后过期。构造函数接受 `*redis.Client`、`*redis.ClusterClient` 及其他 `redis.Scripter` 客户端。
+- `FailurePolicy`：`redisx.FailClosed`（默认）在 Redis 故障时返回包装了 `redisx.ErrSlidingLimiterUnavailable` 的错误。`redisx.FailOpen` 放行请求且不返回错误。两种情况都会设置 `res.Degraded`。Redis 客户端为 nil 时处理方式相同。登录、支付等敏感操作请使用 fail-closed。`Timeout` 限制 Redis 调用时间（默认 150ms）。调用方的上下文被取消或超时时，无论哪种策略，`Allow` 都返回该上下文的错误，且不计为降级。
+- 同一个限流器在所有副本上必须使用相同的 `Name`、`Window` 和 `Limit`。内存随窗口内被接受的请求数增长，因此适合按用户或资源设置的中等额度限流。
+- 指标：`sliding_limit_rejected_total{limiter}` 和 `sliding_limit_degraded_total{limiter,policy}`。`limiter` 是固定的 `Name`；维度不会成为标签。限流器名称超过 100 个后，其余名称记为 `other`。
+
+HTTP 路由使用 `hertzx.SlidingLimit`。可以把它挂到路由上，或在生成的服务中由
+`router/*/middleware.go` 返回。使用 `hertzx.SlidingLimitUser` 时，该中间件必须在
+`hertzx.RequireLogin` 之后执行：
+
+```go
+mw, err := hertzx.SlidingLimit(limiter, hertzx.SlidingLimitUser)
+if err != nil {
+    return err
+}
+h.POST("/v1/generate", mw, generateHandler)
+
+// 自定义维度，例如资源 ID：
+resourceMW, err := hertzx.SlidingLimit(limiter, func(ctx context.Context, c *app.RequestContext) ([]string, error) {
+    return []string{kitexx.TenantID(ctx), c.Param("id")}, nil
+})
+```
+
+`hertzx.SlidingLimitUser` 使用经过验证的租户、realm 和用户，未登录时返回 401。动态租户模式下，请求没有租户时返回 500 并记录错误日志：租户中间件缺失或执行顺序过晚。键函数返回错误或空键时返回 400。超过限制返回 429、code 1008 和 `Retry-After`；fail-closed 返回 503、code 5001。Redis 正常响应时，响应带有 `X-RateLimit-Limit` 和 `X-RateLimit-Remaining`；串联多个限流器时，这些响应头对应最后执行的限流器。handler 可通过 `hertzx.SlidingLimitResult(c)` 读取该结果。请求上下文取消时，中间件以状态码 499 终止请求；请求超时仍返回 503。返回 429 时会记录警告日志，包含限流器名称、路由模板和 `Retry-After`，每个限流器每十秒最多记录一次。指标仍统计每一次拒绝。
+
 ### 用 `kafkax` 发事件和消费事件
 
 `kafka:` 段和前面一样（`enabled`、`source static` 的 `brokers` 或 `source platform` 的 datasource 表 kind 为 kafka 的行），
@@ -1006,6 +1061,8 @@ metrics:
   `code` 的取值同上（客户端同样从 RPCInfo 读：Kitex 等所有中间件返回后才把业务错误交给调用方）
 - `http_server_requests_total{http_method, http_route, status}` / `http_server_duration_seconds`（Hertz）：
   route 是 IDL 里的模式，不是原始路径；没匹配到路由的请求记为 `unmatched`
+- `sliding_limit_rejected_total{limiter}` 和 `sliding_limit_degraded_total{limiter,policy}`：`redisx.SlidingLimiter` 拒绝的请求，以及 Redis 不可用时做出的决定
+- `stat_buffer_flush_total{buffer,status}`、`stat_buffer_flush_duration_seconds{buffer}` 和 `stat_buffer_batch_size{buffer}`：`redisx.StatBuffer` 的刷盘
 - `go_sql_*`（MySQL 连接池，按库）、`redis_commands_total{cmd, status}` / `redis_command_duration_seconds`、
   `kafka_events_published_total`、`kafka_events_handled_total{topic, result}`（`ok`、`retried`、`dlq`）、
   `kafka_records_produced_total`、`kafka_records_fetched_total`、`kafka_broker_connects_total`，以及 Go 运行时和进程指标
