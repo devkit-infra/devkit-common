@@ -858,6 +858,38 @@ IDL 里方法和字段的注释就是文档说明：方法注释的第一句是�
 放在一个没有 `service` 的文件里，约定叫 `docs.thrift`；`@public`、`@perm`、`@audit`、`@limit` 从全部文件读。接口按路径第二段 `/v1/<领域>/...` 分组，`/ping` 归到"系统"。一个领域的接口多了可以再分一层：方法注释里加一行 `// @docs group: <名字>`，这个方法就归到「<领域> › <名字>」下（文档里是领域标签的子标签 `<领域>/<名字>`，带 `parent` 和 `x-displayName`），组按领域文件里第一次出现的顺序排，没写的方法仍直接挂在领域下；左栏里领域是一个可展开收起的目录、组缩进在里面（一个领域的方法全部分了组时 Scalar 原本把领域画成固定标题、组和别的领域平级，`hertzx` 在下发 `/docs/scalar.js` 时去掉了那一句，内嵌文件本身不改；页面按内容哈希带 `?v=` 请求它，换版本不受浏览器和 CDN 一天缓存的影响）；页面打开时左栏全部收起（含第一个领域），直达某个接口的链接仍会展开它所在的领域和组；路径、类型都不变，`PermissionPoints` 的 Tag 仍是领域。
 local 和 dev 开，生产关。
 
+#### 按网关和受众过滤导出
+
+为每个网关方法标记可以获得其契约的客户端，并列出该方法返回的错误码：
+
+```thrift
+service OrderService {
+    // Create an order.
+    // @audience web, mobile
+    // @errors OrderStateInvalid, 1001
+    Order Create(1: CreateReq req) (api.post="/v1/order/create")
+}
+```
+
+```sh
+apidoc -idl-root ../idl -gateway ser-api -audience web -out web.yaml
+apidoc -dir ../idl/ser-api -client mobile -out mobile.yaml
+apidoc -idl-root ../idl -export-dir output/openapi -format json
+```
+
+`-client` 是 `-audience` 的别名；`// @client` 是 `// @audience` 的别名。
+`// @audience *` 表示所有受众都包含该方法。没有标记受众的方法不会出现在任何按受众导出的文档中。
+只指定 `-gateway` 时，导出该网关的全部接口。
+
+`-export-dir` 向空目录写入 `<dir>/<gateway>/<audience>/openapi.yaml`
+（使用 `-format json` 时为 `openapi.json`）。未指定 `-gateway` 时，会在 `-idl-root` 下查找网关；
+未指定 `-audience` 时，会导出所有已声明的受众。用逗号分隔 `-gateway` 和 `-audience` 可选择多个。
+
+过滤时会先移除指向未导出接口的响应链接（包括对可复用链接的引用），
+然后只保留所导出接口能够引用到的组件、标签和安全方案。
+只包含这些接口通过 `// @errors` 声明的错误码，框架错误码也是如此。
+未知错误码或无法解析的引用会导致导出失败。此过滤控制导出的文档；网关仍在运行时执行鉴权。
+
 ### 响应壳与分页（`hertzx.OK`、`pagex`）
 
 网关方法的 IDL 返回类型就是数据结构体（没有数据用 `common.Empty`）；handler 以 `hertzx.OK(c, &data)`（`hertzx.OK(c, &common.Empty{})` 回没有 `data` 的壳）
@@ -910,7 +942,7 @@ auth:
 
 **必填的身份配置（devkit-common v0.86.0）**：用户令牌没有默认签发方。`auth.enabled` 为 true 时必须设置 `auth.issuer`；
 `identity.mode` 为 `log` 或 `enforce` 时必须设置 `identity.issuer`。认证服务、网关和 RPC 服务使用同一个值。
-留空时取 `AUTH_JWT_ISSUER`。`service_identity.mode` 为 `log` 或 `enforce` 时必须设置 `service_identity.dir` 和
+留空时取 `AUTH_JWT_ISSUER`。配置值和环境变量中的签发方都会去除首尾空白。`service_identity.mode` 为 `log` 或 `enforce` 时必须设置 `service_identity.dir` 和
 `service_identity.audience`；留空时分别取 `SERVICE_IDENTITY_DIR` 和 `SERVICE_IDENTITY_AUDIENCE`。
 显式配置优先于这些环境变量。未开启的功能不需要这些值。集群签发方 `service_identity.issuer` 保留 Kubernetes 默认值。
 

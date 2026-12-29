@@ -29,6 +29,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -46,7 +47,49 @@ func main() {
 	title := flag.String("title", "", "info.title (default: the IDL's file name)")
 	version := flag.String("version", "", "info.version (default: dev)")
 	desc := flag.String("description", "", "info.description")
+	root := flag.String("idl-root", "", "the IDL repository root, used with -gateway or -export-dir")
+	gateway := flag.String("gateway", "", "export only this gateway (comma-separated with -export-dir)")
+	audience := flag.String("audience", "", "export only methods marked // @audience <name> (comma-separated with -export-dir)")
+	client := flag.String("client", "", "alias of -audience")
+	exportDir := flag.String("export-dir", "", "write separate documents to <dir>/<gateway>/<audience>/openapi.yaml")
+	format := flag.String("format", "yaml", "output format: yaml or json")
 	flag.Parse()
+	if *format != "yaml" && *format != "json" {
+		fmt.Fprintln(os.Stderr, "apidoc: -format must be yaml or json")
+		os.Exit(2)
+	}
+	filtered := false
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "idl-root", "gateway", "audience", "client", "export-dir":
+			filtered = true
+		}
+	})
+	if filtered {
+		for _, f := range []struct{ name, value string }{
+			{"idl-root", *root}, {"gateway", *gateway}, {"audience", *audience}, {"client", *client}, {"export-dir", *exportDir},
+		} {
+			visited := false
+			flag.Visit(func(v *flag.Flag) { visited = visited || v.Name == f.name })
+			if visited && f.value == "" {
+				fmt.Fprintf(os.Stderr, "apidoc: -%s must not be empty\n", f.name)
+				os.Exit(2)
+			}
+		}
+		err := runFiltered(exportOptions{
+			idl: *idl, dir: *dir, root: *root, gateway: *gateway,
+			audience: *audience, client: *client, exportDir: *exportDir,
+			out: *out, title: *title, version: *version, description: *desc,
+		})
+		if err == nil && *format == "json" {
+			err = convertOutputJSON(*out, *exportDir)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "apidoc:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *idl == "" && *dir == "" {
 		fmt.Fprintln(os.Stderr, "apidoc: -idl <file> or -dir <directory> is required")
 		os.Exit(2)
@@ -57,10 +100,53 @@ func main() {
 	} else {
 		err = run(*idl, *out, *title, *version, *desc)
 	}
+	if err == nil && *format == "json" {
+		err = convertOutputJSON(*out, "")
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "apidoc:", err)
 		os.Exit(1)
 	}
+}
+
+// convertOutputJSON rewrites generated documents as JSON. Batch exports use
+// openapi.json; a single export keeps the path given by -out.
+func convertOutputJSON(out, exportDir string) error {
+	files := []string{out}
+	if exportDir != "" {
+		var err error
+		files, err = filepath.Glob(filepath.Join(exportDir, "*", "*", "openapi.yaml"))
+		if err != nil {
+			return err
+		}
+	}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			return err
+		}
+		var doc any
+		if err := yaml.Unmarshal(b, &doc); err != nil {
+			return err
+		}
+		j, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return err
+		}
+		dst := f
+		if exportDir != "" {
+			dst = filepath.Join(filepath.Dir(f), "openapi.json")
+		}
+		if err := os.WriteFile(dst, append(j, '\n'), 0o644); err != nil {
+			return err
+		}
+		if dst != f {
+			if err := os.Remove(f); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func run(idl, out, title, version, desc string) error {

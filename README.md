@@ -1310,6 +1310,43 @@ domain and group), and neither paths nor types change (`PermissionPoints` keeps
 the domain as its Tag). On for local and
 dev, off in production.
 
+#### Filtered exports per gateway and audience
+
+Mark each gateway method with the clients that may receive its contract, and
+list the error codes that method returns:
+
+```thrift
+service OrderService {
+    // Create an order.
+    // @audience web, mobile
+    // @errors OrderStateInvalid, 1001
+    Order Create(1: CreateReq req) (api.post="/v1/order/create")
+}
+```
+
+```sh
+apidoc -idl-root ../idl -gateway ser-api -audience web -out web.yaml
+apidoc -dir ../idl/ser-api -client mobile -out mobile.yaml
+apidoc -idl-root ../idl -export-dir output/openapi -format json
+```
+
+`-client` is an alias of `-audience`; `// @client` is an alias of `// @audience`.
+`// @audience *` includes a method for every audience. A method without an
+audience is excluded from every audience-specific export. With only `-gateway`,
+the export contains all operations of that gateway.
+
+`-export-dir` writes `<dir>/<gateway>/<audience>/openapi.yaml` (or `openapi.json`
+with `-format json`) into an empty directory. Without `-gateway` it discovers
+gateways under `-idl-root`; without `-audience` it exports every declared
+audience. Comma-separated `-gateway` and `-audience` values select several.
+
+Filtered documents first remove response links to operations that are not
+exported, including references to reusable links, and then keep only the
+components, tags and security schemes reachable from the exported operations. Only error codes named by `// @errors` on those
+operations are included, including framework codes. An unknown error code or an
+unresolved reference fails the export. This filtering controls exported
+documents; the gateway still enforces authorization at runtime.
+
 ### Response envelope and paging (`hertzx.OK`, `pagex`)
 
 A gateway method's IDL return type is its data struct (`common.Empty` when
