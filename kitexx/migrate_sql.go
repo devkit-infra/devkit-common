@@ -168,6 +168,9 @@ func runMigration(ctx context.Context, cfg Config, c migrationCommand) error {
 	if !cfg.MySQL.Enabled {
 		return errors.New("kitexx: migrations need mysql.enabled: true")
 	}
+	if cfg.Service.Name == "" {
+		return errors.New("kitexx: migrations need service.name: the history of a database is kept per service")
+	}
 	if err := cfg.MySQL.Validate(); err != nil {
 		return err
 	}
@@ -200,6 +203,9 @@ func runMigration(ctx context.Context, cfg Config, c migrationCommand) error {
 		return err
 	}
 	opts := c.opts
+	// The history is the service's own: services that share the tenant
+	// database (mysql.source platform) each migrate their own tables.
+	opts.Service = cfg.Service.Name
 	opts.Dir = dir
 	opts.Executor = strings.TrimSpace(os.Getenv(MigrationExecutorEnv))
 	if res.rule == mysqlRuleService {
@@ -209,7 +215,7 @@ func runMigration(ctx context.Context, cfg Config, c migrationCommand) error {
 		zlog.Info("migration applied", zlog.Int("migration_version", a.Version), zlog.Str("file", a.File),
 			zlog.Str("checksum", a.Checksum), zlog.Dur("took", a.Duration))
 	}
-	zlog.Info("migrate starting", zlog.Str("db", res.target.DB),
+	zlog.Info("migrate starting", zlog.Str("db", res.target.DB), zlog.Str("history_of", opts.Service),
 		zlog.Str("source", cfg.MySQL.SourceName()), zlog.Str("dir", dir))
 	out, err := mysqlx.Migrate(ctx, res.target, opts)
 	if err != nil {

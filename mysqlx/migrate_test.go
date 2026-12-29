@@ -19,10 +19,23 @@ import (
 var migrationDBSeq atomic.Int64
 
 type migrationFixture struct {
-	t      *testing.T
-	db     *sql.DB
-	target Target
-	dir    string
+	t       *testing.T
+	db      *sql.DB
+	target  Target
+	dir     string
+	service string
+}
+
+// as is the same database seen by another service, with its own directory.
+func (f *migrationFixture) as(service string) *migrationFixture {
+	g := *f
+	g.service, g.dir = service, f.t.TempDir()
+	return &g
+}
+
+// lockSQL is the name of the service's migration lock, computed by MySQL.
+func (f *migrationFixture) lockSQL() string {
+	return "CONCAT('devkit-migrate-', LEFT(SHA2(CONCAT(DATABASE(), '/" + f.service + "'), 256), 40))"
 }
 
 func newMigrationFixture(t *testing.T) *migrationFixture {
@@ -57,7 +70,7 @@ func newMigrationFixture(t *testing.T) *migrationFixture {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	return &migrationFixture{
-		t: t, db: db, dir: t.TempDir(),
+		t: t, db: db, dir: t.TempDir(), service: "svc",
 		target: Target{Addr: cfg.Addr, DB: name, User: cfg.User, Password: cfg.Passwd},
 	}
 }
@@ -78,6 +91,9 @@ func (f *migrationFixture) exec(q string, args ...any) {
 
 func (f *migrationFixture) run(o MigrationOptions) (MigrationResult, error) {
 	o.Dir = f.dir
+	if o.Service == "" {
+		o.Service = f.service
+	}
 	if o.Executor == "" {
 		o.Executor = "test-runner"
 	}
@@ -97,7 +113,7 @@ func (f *migrationFixture) state(version int64, dirty bool) {
 	f.t.Helper()
 	var v int64
 	var d bool
-	err := f.db.QueryRow("SELECT version, dirty FROM schema_migrations").Scan(&v, &d)
+	err := f.db.QueryRow("SELECT version, dirty FROM schema_migrations WHERE service = ?", f.service).Scan(&v, &d)
 	if version == 0 && !dirty && errors.Is(err, sql.ErrNoRows) {
 		return
 	}
@@ -105,7 +121,7 @@ func (f *migrationFixture) state(version int64, dirty bool) {
 		f.t.Fatal(err)
 	}
 	if v != version || d != dirty {
-		f.t.Fatalf("schema_migrations = (%d, dirty %v), want (%d, dirty %v)", v, d, version, dirty)
+		f.t.Fatalf("schema_migrations of %s = (%d, dirty %v), want (%d, dirty %v)", f.service, v, d, version, dirty)
 	}
 }
 
@@ -176,7 +192,7 @@ func TestMigrateAppliesAndAudits(t *testing.T) {
 	r := f.mustRun(MigrationOptions{OnApplied: func(AppliedMigration) {
 		// Another connection cannot take the lock while the command runs.
 		var owner sql.NullInt64
-		q := "SELECT IS_USED_LOCK(CONCAT('devkit-migrate-', LEFT(SHA2(DATABASE(), 256), 40)))"
+		q := "SELECT IS_USED_LOCK(" + f.lockSQL() + ")"
 		if err := f.db.QueryRow(q).Scan(&owner); err != nil {
 			t.Error(err)
 		}
@@ -194,7 +210,7 @@ func TestMigrateAppliesAndAudits(t *testing.T) {
 	if n := f.count("SELECT COUNT(*) FROM schema_migrations_audit WHERE executor = 'test-runner' AND status = 'applied' AND action = 'apply' AND CHAR_LENGTH(checksum) = 64 AND duration_ms >= 0 AND finished_at IS NOT NULL"); n != 2 {
 		t.Fatalf("audit rows %d", n)
 	}
-	if n := f.count("SELECT IS_FREE_LOCK(CONCAT('devkit-migrate-', LEFT(SHA2(DATABASE(), 256), 40)))"); n != 1 {
+	if n := f.count("SELECT IS_FREE_LOCK(" + f.lockSQL() + ")"); n != 1 {
 		t.Fatal("lock not released")
 	}
 	if r := f.mustRun(MigrationOptions{}); len(r.Applied) != 0 || r.Version != 10 {
@@ -366,7 +382,7 @@ func TestMigrateConcurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, "DO GET_LOCK(CONCAT('devkit-migrate-', LEFT(SHA2(DATABASE(), 256), 40)), 0)"); err != nil {
+	if _, err := conn.ExecContext(ctx, "DO GET_LOCK("+f.lockSQL()+", 0)"); err != nil {
 		t.Fatal(err)
 	}
 	_, err = f.run(MigrationOptions{LockTimeout: 100 * time.Millisecond})
@@ -389,7 +405,7 @@ func TestMigrateLostLockAndCancellation(t *testing.T) {
 	g.file("000001_init.up.sql", "SELECT SLEEP(10);")
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	if _, err := Migrate(ctx, g.target, MigrationOptions{Dir: g.dir}); !errors.Is(err, ErrMigrationDirty) {
+	if _, err := Migrate(ctx, g.target, MigrationOptions{Service: g.service, Dir: g.dir}); !errors.Is(err, ErrMigrationDirty) {
 		t.Fatalf("cancelled migration: %v", err)
 	}
 	g.state(1, true)
@@ -402,5 +418,121 @@ func TestMigrateRefusedInTakeover(t *testing.T) {
 	_, err := Migrate(context.Background(), Target{}, MigrationOptions{Dir: t.TempDir()})
 	if err == nil || !strings.Contains(err.Error(), "takeover") {
 		t.Fatalf("takeover: %v", err)
+	}
+}
+
+// Services that share a database (mysql.source platform) each have their own
+// migrations. The history used to be the database's: the second service to
+// migrate was told that the first one's migrations had changed or were
+// missing from its directory, and a baseline answered "already managed".
+func TestMigrateServicesShareADatabase(t *testing.T) {
+	order := newMigrationFixture(t)
+	order.service = "ser-order"
+	order.file("000001_init.up.sql", "CREATE TABLE orders (id BIGINT PRIMARY KEY);")
+	order.file("000002_more.up.sql", "ALTER TABLE orders ADD COLUMN note VARCHAR(32) NULL;")
+	if r := order.mustRun(MigrationOptions{}); r.Version != 2 || len(r.Applied) != 2 {
+		t.Fatalf("ser-order: %+v", r)
+	}
+
+	member := order.as("ser-member")
+	member.file("000001_init.up.sql", "CREATE TABLE members (id BIGINT PRIMARY KEY);")
+	// The database holds tables and nothing says whether this service's
+	// migrations made any of them: it has to be said once.
+	_, err := member.run(MigrationOptions{})
+	if !errors.Is(err, ErrBaselineRequired) || !strings.Contains(err.Error(), "ser-member") || !strings.Contains(err.Error(), "other services") {
+		t.Fatalf("first migration of the second service: %v", err)
+	}
+	zero := int64(0)
+	member.mustRun(MigrationOptions{Baseline: &zero})
+	if r := member.mustRun(MigrationOptions{}); r.Version != 1 || len(r.Applied) != 1 {
+		t.Fatalf("ser-member: %+v", r)
+	}
+	member.state(1, false)
+	order.state(2, false)
+	if n := order.count("SELECT COUNT(*) FROM schema_migrations"); n != 2 {
+		t.Fatalf("schema_migrations has %d rows, want one per service", n)
+	}
+
+	// Each goes on by itself, and a version of one is not a version of the other.
+	member.file("000002_more.up.sql", "ALTER TABLE members ADD COLUMN note VARCHAR(32) NULL;")
+	member.file("000003_fail.up.sql", "INSERT INTO missing_table VALUES (1);")
+	if _, err := member.run(MigrationOptions{}); !errors.Is(err, ErrMigrationDirty) {
+		t.Fatalf("ser-member's failing migration: %v", err)
+	}
+	member.state(3, true)
+	// One service's dirty migration does not stop the other.
+	order.file("000003_more.up.sql", "ALTER TABLE orders ADD COLUMN extra INT NULL;")
+	if r := order.mustRun(MigrationOptions{}); r.Version != 3 || len(r.Applied) != 1 {
+		t.Fatalf("ser-order while ser-member is dirty: %+v", r)
+	}
+	if _, err := order.run(MigrationOptions{Resolve: ResolveRetry, ResolveVersion: 3}); err == nil {
+		t.Fatal("ser-order resolved ser-member's dirty migration")
+	}
+	member.mustRun(MigrationOptions{Resolve: ResolveRetry, ResolveVersion: 3})
+	member.state(2, false)
+	order.state(3, false)
+	if n := order.count("SELECT COUNT(*) FROM schema_migrations_audit WHERE service = 'ser-member' AND version = 3 AND status = 'failed'"); n != 1 {
+		t.Fatalf("ser-member's failure is recorded %d times", n)
+	}
+
+	// The lock is the service's too: while ser-order migrates, ser-member does not wait.
+	ctx := context.Background()
+	conn, err := order.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "DO GET_LOCK("+order.lockSQL()+", 0)"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(ctx, "DO RELEASE_ALL_LOCKS()")
+	if _, err := order.run(MigrationOptions{LockTimeout: 100 * time.Millisecond}); err == nil || !strings.Contains(err.Error(), "another migration of service ser-order") {
+		t.Fatalf("ser-order under its own lock: %v", err)
+	}
+	if err := os.Remove(filepath.Join(member.dir, "000003_fail.up.sql")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := member.run(MigrationOptions{LockTimeout: 100 * time.Millisecond}); err != nil {
+		t.Fatalf("ser-member while ser-order holds its lock: %v", err)
+	}
+
+	if _, err := Migrate(ctx, order.target, MigrationOptions{Dir: order.dir}); err == nil || !strings.Contains(err.Error(), "name of the service") {
+		t.Fatalf("no service name: %v", err)
+	}
+}
+
+// Two services that migrate an empty database at the same moment both create
+// the record tables; neither may fail on the other's.
+func TestMigrateServicesStartTogether(t *testing.T) {
+	f := newMigrationFixture(t)
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for i := 0; i < 6; i++ {
+		g := f.as(fmt.Sprintf("ser-%d", i))
+		g.file("000001_init.up.sql", fmt.Sprintf("CREATE TABLE IF NOT EXISTS t%d (id BIGINT PRIMARY KEY);", i))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := g.run(MigrationOptions{})
+			// Whoever comes after the first table exists is asked for a
+			// baseline; that is the answer to give, not a failed CREATE TABLE.
+			if errors.Is(err, ErrBaselineRequired) {
+				zero := int64(0)
+				if _, err = g.run(MigrationOptions{Baseline: &zero}); err == nil {
+					_, err = g.run(MigrationOptions{})
+				}
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := f.count("SELECT COUNT(*) FROM schema_migrations WHERE version = 1 AND dirty = 0"); n != 6 {
+		t.Fatalf("%d services at version 1, want 6", n)
 	}
 }

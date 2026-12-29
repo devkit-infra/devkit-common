@@ -124,7 +124,7 @@ func TestMigrateWarnsWhenFailureAuditCannotBeWritten(t *testing.T) {
 				ctx, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
 				defer cancel()
 			}
-			_, err := Migrate(ctx, f.target, MigrationOptions{Dir: f.dir})
+			_, err := Migrate(ctx, f.target, MigrationOptions{Service: f.service, Dir: f.dir})
 			if !errors.Is(err, ErrMigrationDirty) {
 				t.Fatalf("want dirty migration, got %v", err)
 			}

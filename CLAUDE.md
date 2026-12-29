@@ -454,7 +454,18 @@ same way.
 - `mysqlx/migrate.go`, `kitexx/migrate_sql.go`: explicit `--migrate`, before
   `NewRuntime` and `app.Setup`. One dedicated connection holds `GET_LOCK`
   throughout and is discarded afterwards; every statement uses that connection.
-  `schema_migrations` keeps `version` and `dirty` for `--verify`;
+  The history is per service (`MigrationOptions.Service`, kitexx passes
+  `service.name`): services that share a database (`mysql.source platform`,
+  nine of sportsbook's) each migrate the tables they own, so both record
+  tables carry a `service` column, the lock is `<database>/<service>`, and
+  only creating or converting the record tables takes the database's lock
+  (`createTables`). It was per database until the review of 2026-12-29: the
+  second service was told the first one's files had changed or were missing.
+  `schema_migrations` keeps `version` and `dirty`, one row per service, for
+  `--verify` (`migrationsClean`, its own row); a table without the service
+  column is another tool's (golang-migrate), adopted by a baseline, which
+  adds the column. A service that finds tables and no records of its own is
+  asked for a baseline, `0` included: nothing says whose the tables are.
   `schema_migrations_audit` records attempts. MySQL DDL commits implicitly, so a
   failure stays dirty until `--migrate-resolve`. Never run in takeover mode.
   `rt.AutoMigrate` remains the read-only drift check in uat and prod.

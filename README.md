@@ -515,10 +515,17 @@ If the migration directory is missing or contains no `*.up.sql` files, every
 migration command, including baseline and resolve, exits with an error before
 connecting to a database. Normal service start-up does not read this directory.
 
-The executor holds a MySQL `GET_LOCK`, one per database, on a single dedicated
-connection for the whole command. `schema_migrations` keeps the compatible
-`version` and `dirty` columns that `--verify` reads. The separate
-`schema_migrations_audit` table records each attempt's version, file, SHA-256
+The history is the service's own. Services that share a database
+(`mysql.source: platform`) each keep a `migrations` directory for the tables
+they own; versions, the dirty state and the lock are per service
+(`service.name`), so one service's migration neither blocks nor fails
+another's. The two record tables are shared and carry a `service` column.
+
+The executor holds a MySQL `GET_LOCK`, one per service and database, on a
+single dedicated connection for the whole command. `schema_migrations` has one
+row per service, with the `version` and `dirty` columns that `--verify` reads
+for its own service. The separate
+`schema_migrations_audit` table records each attempt's service, version, file, SHA-256
 `checksum`, `duration_ms`, `executor`, status and error. The executor defaults to
 the OS user and host; set `MIGRATION_EXECUTOR` to name a pipeline or release.
 The migration account needs permission to create and change the service's tables,
@@ -528,9 +535,17 @@ If the database already has records from another migration tool
 (`schema_migrations`, `flyway_schema_history`, `goose_db_version` or Liquibase's
 `DATABASECHANGELOG`), the executor stops without changing anything. Check which
 files that database already contains, then run `--migrate-baseline=<version>`.
-When `schema_migrations` has a record, the baseline must equal its version.
+When `schema_migrations` has a record of another tool (a table without the
+`service` column, as golang-migrate keeps it), the baseline must equal its
+version; the baseline adds the column and the record becomes this service's.
 A database whose tables were created by `rt.AutoMigrate` can be baselined the
 same way.
+
+The same question is asked of every service that migrates a database which
+already holds tables, also when the tables are those of the other services
+that share it: nothing says whether this service's migrations made any of them.
+Run `--migrate-baseline=<version>` once for that service, `0` when none of its
+migrations is applied.
 
 MySQL commits DDL implicitly. Before each file the executor marks it dirty; if
 the file fails or the process stops, the database stays dirty and later runs
@@ -541,9 +556,9 @@ remains dirty.
 
 Every migration command is refused in takeover mode. After the migration, the
 service starts as usual: in `uat` and `prod`, `rt.AutoMigrate` remains a read-only
-drift check, and `--verify` checks that `schema_migrations` is not dirty.
+drift check, and `--verify` checks that the service's record in `schema_migrations` is not dirty.
 
-Go programs use `mysqlx.Migrate(ctx, target, mysqlx.MigrationOptions{Dir: "migrations"})`;
+Go programs use `mysqlx.Migrate(ctx, target, mysqlx.MigrationOptions{Service: "order", Dir: "migrations"})`;
 the service templates call `kitexx.MigrateFlag()` and `kitexx.RunMigrate(cfg)`.
 
 ### Redis with `redisx`, and idempotent requests

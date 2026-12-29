@@ -329,9 +329,13 @@ mysql:
 如果迁移目录不存在或不包含 `*.up.sql` 文件，所有迁移命令（包括设置基线和恢复操作）
 都会在连接数据库前报错退出。服务正常启动时不会读取该目录。
 
-执行器在整条命令期间使用同一个专用连接持有 MySQL `GET_LOCK`，每个数据库一把锁。
-`schema_migrations` 保留兼容的 `version` 和 `dirty` 字段，供 `--verify` 读取。
-独立的 `schema_migrations_audit` 表记录每次尝试的版本、文件、SHA-256 `checksum`、
+迁移历史属于服务自己。共用一个数据库的服务（`mysql.source: platform`）各有自己的 `migrations` 目录，
+只迁移自己拥有的表；版本、dirty 状态和锁都按服务（`service.name`）分开，一个服务的迁移不会挡住别的服务，
+也不会让别的服务失败。两张记录表是共用的，带 `service` 列。
+
+执行器在整条命令期间使用同一个专用连接持有 MySQL `GET_LOCK`，每个服务在每个数据库里一把锁。
+`schema_migrations` 每个服务一行，保留 `version` 和 `dirty` 字段，`--verify` 读取本服务的那一行。
+独立的 `schema_migrations_audit` 表记录每次尝试的服务、版本、文件、SHA-256 `checksum`、
 `duration_ms`、`executor`、状态和错误。执行人默认为操作系统用户和主机名；
 可设置 `MIGRATION_EXECUTOR` 标明流水线或发布。迁移账号需要有创建和修改本服务数据表的权限，
 包括这两张表。
@@ -339,8 +343,13 @@ mysql:
 如果数据库中已有其他迁移工具的记录（`schema_migrations`、`flyway_schema_history`、
 `goose_db_version` 或 Liquibase 的 `DATABASECHANGELOG`），执行器会停止，不做任何更改。
 确认该数据库已经包含哪些迁移后，运行 `--migrate-baseline=<version>`。
-当 `schema_migrations` 中有记录时，基线版本必须与其版本一致。
+当 `schema_migrations` 中有其他工具的记录时（没有 `service` 列的表，golang-migrate 就是这样记的），
+基线版本必须与其版本一致；设置基线时会补上这一列，这条记录归本服务。
 由 `rt.AutoMigrate` 建表的数据库也可以用同样的方式设置基线。
+
+数据库里已经有表时，每个第一次迁移它的服务都会被问到同一个问题，即使那些表是共用这个库的其他服务的：
+没有任何记录能说明本服务的迁移是否已经建过其中的表。为该服务执行一次 `--migrate-baseline=<version>`，
+它的迁移一个都没有执行过时写 `0`。
 
 MySQL 的 DDL 会隐式提交。执行每个文件前，执行器会将其标记为 dirty；如果文件执行失败或进程中止，
 数据库保持 dirty，之后的运行会拒绝继续。检查数据库后，选择一种 `--migrate-resolve` 操作。
@@ -348,9 +357,9 @@ MySQL 的 DDL 会隐式提交。执行每个文件前，执行器会将其标记
 执行器会输出警告日志，数据库仍保持 dirty。
 
 接管模式下拒绝所有迁移命令。迁移完成后，服务照常启动：在 `uat` 和 `prod` 中，
-`rt.AutoMigrate` 仍只读检查结构漂移，`--verify` 会检查 `schema_migrations` 是否为 dirty。
+`rt.AutoMigrate` 仍只读检查结构漂移，`--verify` 会检查本服务在 `schema_migrations` 中的记录是否为 dirty。
 
-Go 程序使用 `mysqlx.Migrate(ctx, target, mysqlx.MigrationOptions{Dir: "migrations"})`；
+Go 程序使用 `mysqlx.Migrate(ctx, target, mysqlx.MigrationOptions{Service: "order", Dir: "migrations"})`；
 服务模板调用 `kitexx.MigrateFlag()` 和 `kitexx.RunMigrate(cfg)`。
 
 ### 用 `redisx` 连 Redis，以及幂等请求

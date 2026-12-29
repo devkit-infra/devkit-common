@@ -47,12 +47,16 @@ const (
 // MigrationOptions controls one explicit migration command. Baseline and
 // Resolve only change the migration records; they execute no migration file.
 type MigrationOptions struct {
+	// Service names whose migrations these are. The history is kept per
+	// service: services that share a database (mysql.source platform) each
+	// have their own directory, versions, dirty state and lock. Required.
+	Service string
 	// Dir holds <version>_<description>.up.sql, the files testx.WithMySQL reads.
 	Dir string
 	// Executor is written to the audit table. Default: the OS user and host.
 	Executor string
 	// LockTimeout is how long to wait for another migration of the same
-	// database. Default 60s.
+	// service in the same database. Default 60s.
 	LockTimeout time.Duration
 	// Baseline, when set, marks every migration up to this version as applied
 	// without running it. 0 records an empty baseline.
@@ -178,6 +182,9 @@ func Migrate(ctx context.Context, target Target, opts MigrationOptions) (Migrati
 	if inTakeover() {
 		return res, errors.New("mysqlx: migrations are refused in takeover mode") // [takeover]
 	}
+	if opts.Service == "" || len(opts.Service) > maxMigrationService {
+		return res, fmt.Errorf("mysqlx: migrations need the name of the service they belong to (1 to %d bytes), got %q", maxMigrationService, opts.Service)
+	}
 	if opts.Baseline != nil && opts.Resolve != "" {
 		return res, errors.New("mysqlx: baseline and resolve cannot be combined")
 	}
@@ -262,8 +269,12 @@ func Migrate(ctx context.Context, target Target, opts MigrationOptions) (Migrati
 		}
 	}
 	s.database = dbName.String
-	sum := sha256.Sum256([]byte(s.database))
-	s.lock = "devkit-migrate-" + hex.EncodeToString(sum[:])[:40]
+	// One migration of a service at a time; the services of a database do
+	// not wait for each other. A database name cannot hold a slash.
+	s.lock = migrationLock(s.database + "/" + opts.Service)
+	// What they share are the two record tables: creating them is the one
+	// step taken under a lock of the database.
+	s.schemaLock = migrationLock(s.database)
 	s.versions = quoteMigrationIdent(s.database) + ".`schema_migrations`"
 	s.audit = quoteMigrationIdent(s.database) + ".`schema_migrations_audit`"
 
@@ -292,12 +303,22 @@ func quoteMigrationIdent(s string) string {
 	return "`" + strings.ReplaceAll(s, "`", "``") + "`"
 }
 
+// maxMigrationService is the width of the service column of the record tables.
+const maxMigrationService = 128
+
+// migrationLock is the name of a MySQL user lock (at most 64 characters).
+func migrationLock(of string) string {
+	sum := sha256.Sum256([]byte(of))
+	return "devkit-migrate-" + hex.EncodeToString(sum[:])[:40]
+}
+
 type migrationSession struct {
 	conn            *sql.Conn
 	opts            MigrationOptions
 	files           []Migration
 	database        string
 	lock            string
+	schemaLock      string
 	versions, audit string
 	locked          bool
 }
@@ -325,7 +346,7 @@ func (s *migrationSession) acquire(ctx context.Context) error {
 			return nil
 		}
 		if !time.Now().Before(deadline) {
-			return fmt.Errorf("mysqlx: another migration holds the lock of database %s (waited %s)", s.database, s.opts.LockTimeout)
+			return fmt.Errorf("mysqlx: another migration of service %s holds the lock of database %s (waited %s)", s.opts.Service, s.database, s.opts.LockTimeout)
 		}
 	}
 }
@@ -360,15 +381,17 @@ type migrationAudit struct {
 
 type migrationState struct {
 	hasVersions, hasAudit bool
-	current               int64
-	dirty                 bool
-	rows                  int
-	managed               bool
-	hasApplied            bool
-	external              []string
-	existingTables        []string
-	applied               map[int64]migrationAudit
-	last                  *migrationAudit
+	// others: other services have migration records in this database.
+	others         bool
+	current        int64
+	dirty          bool
+	rows           int
+	managed        bool
+	hasApplied     bool
+	external       []string
+	existingTables []string
+	applied        map[int64]migrationAudit
+	last           *migrationAudit
 }
 
 var externalMigrationTables = []string{"flyway_schema_history", "goose_db_version", "DATABASECHANGELOG"}
@@ -409,15 +432,37 @@ func (s *migrationSession) state(ctx context.Context) (*migrationState, error) {
 	}
 	sort.Strings(st.existingTables)
 
+	byService, err := s.serviceColumns(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if st.hasAudit && !byService["schema_migrations_audit"] {
+		return nil, errors.New("mysqlx: schema_migrations_audit has no service column: it is not this migration executor's table; move it away, then baseline")
+	}
+
+	// A record of this service, or one that names no service: the table of
+	// another tool (golang-migrate keeps version and dirty in a table of this
+	// name, without a service column), which a baseline adopts.
+	type record struct {
+		rows    int
+		current int64
+		dirty   bool
+	}
+	var own, foreign record
 	if st.hasVersions {
-		rows, err := s.conn.QueryContext(ctx, "SELECT version, dirty FROM "+s.versions)
+		q, args := "SELECT '', version, dirty FROM "+s.versions, []any(nil)
+		if byService["schema_migrations"] {
+			q, args = "SELECT service, version, dirty FROM "+s.versions+" WHERE service IN (?, '')", []any{s.opts.Service}
+		}
+		rows, err := s.conn.QueryContext(ctx, q, args...)
 		if err != nil {
 			return nil, fmt.Errorf("mysqlx: read schema_migrations (version, dirty): %w", err)
 		}
 		for rows.Next() {
+			var service string
 			var v sql.NullInt64
 			var d sql.NullInt64
-			if err := rows.Scan(&v, &d); err != nil {
+			if err := rows.Scan(&service, &v, &d); err != nil {
 				_ = rows.Close()
 				return nil, fmt.Errorf("mysqlx: read schema_migrations (version, dirty): %w", err)
 			}
@@ -425,12 +470,16 @@ func (s *migrationSession) state(ctx context.Context) (*migrationState, error) {
 				_ = rows.Close()
 				return nil, errors.New("mysqlx: schema_migrations has a NULL version or dirty value")
 			}
-			st.rows++
-			if v.Int64 > st.current {
-				st.current = v.Int64
+			r := &foreign
+			if service != "" {
+				r = &own
+			}
+			r.rows++
+			if v.Int64 > r.current {
+				r.current = v.Int64
 			}
 			if d.Int64 != 0 {
-				st.dirty = true
+				r.dirty = true
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -440,7 +489,10 @@ func (s *migrationSession) state(ctx context.Context) (*migrationState, error) {
 		_ = rows.Close()
 	}
 	if st.hasAudit {
-		rows, err := s.conn.QueryContext(ctx, "SELECT id, version, checksum, action, status FROM "+s.audit+" ORDER BY id")
+		if err := s.conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+s.audit+" WHERE service <> ?)", s.opts.Service).Scan(&st.others); err != nil {
+			return nil, fmt.Errorf("mysqlx: read schema_migrations_audit: %w", err)
+		}
+		rows, err := s.conn.QueryContext(ctx, "SELECT id, version, checksum, action, status FROM "+s.audit+" WHERE service = ? ORDER BY id", s.opts.Service)
 		if err != nil {
 			return nil, fmt.Errorf("mysqlx: read schema_migrations_audit: %w", err)
 		}
@@ -473,6 +525,10 @@ func (s *migrationSession) state(ctx context.Context) (*migrationState, error) {
 		}
 		_ = rows.Close()
 	}
+	st.rows, st.current, st.dirty = own.rows, own.current, own.dirty
+	if !st.managed && own.rows == 0 {
+		st.rows, st.current, st.dirty = foreign.rows, foreign.current, foreign.dirty
+	}
 	if !st.managed {
 		if st.rows > 0 {
 			st.external = append(st.external, fmt.Sprintf("schema_migrations (version %d)", st.current))
@@ -493,6 +549,25 @@ func (s *migrationSession) state(ctx context.Context) (*migrationState, error) {
 		}
 	}
 	return st, nil
+}
+
+// serviceColumns reports which of the two record tables have the service
+// column, keyed by the table's name in lower case.
+func (s *migrationSession) serviceColumns(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.conn.QueryContext(ctx, "SELECT TABLE_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN ('schema_migrations', 'schema_migrations_audit') AND COLUMN_NAME = 'service'", s.database)
+	if err != nil {
+		return nil, fmt.Errorf("mysqlx: read migration tables: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out[strings.ToLower(name)] = true
+	}
+	return out, rows.Err()
 }
 
 func latestApplied(applied map[int64]migrationAudit) int64 {
@@ -563,8 +638,12 @@ func (s *migrationSession) run(ctx context.Context) (MigrationResult, error) {
 		return res, fmt.Errorf("%w: %s; confirm which migrations are already applied and run --migrate-baseline=<version>", ErrBaselineRequired, strings.Join(st.external, ", "))
 	}
 	if !st.managed && len(st.existingTables) > 0 {
-		return res, fmt.Errorf("%w: database %s already contains tables (%s) with no migration records; confirm which migrations are already applied and run --migrate-baseline=<version>",
-			ErrBaselineRequired, s.database, summarizeMigrationTables(st.existingTables))
+		whose := "no migration records"
+		if st.others {
+			whose = "migration records of other services only"
+		}
+		return res, fmt.Errorf("%w: database %s already contains tables (%s) and %s; confirm which migrations of service %s are already applied and run --migrate-baseline=<version> (0 when none of them is)",
+			ErrBaselineRequired, s.database, summarizeMigrationTables(st.existingTables), whose, s.opts.Service)
 	}
 	if st.managed {
 		if want := latestApplied(st.applied); !st.hasVersions || st.current != want || st.rows > 1 {
@@ -575,7 +654,7 @@ func (s *migrationSession) run(ctx context.Context) (MigrationResult, error) {
 	if err != nil {
 		return res, err
 	}
-	if err := s.createTables(ctx, st); err != nil {
+	if err := s.createTables(ctx); err != nil {
 		return res, err
 	}
 	for _, f := range pending {
@@ -594,8 +673,8 @@ func (s *migrationSession) run(ctx context.Context) (MigrationResult, error) {
 			if err := s.setVersion(ctx, tx, f.Version, true); err != nil {
 				return err
 			}
-			r, err := tx.ExecContext(ctx, "INSERT INTO "+s.audit+" (version, filename, checksum, duration_ms, executor, action, status, started_at) VALUES (?, ?, ?, 0, ?, 'apply', 'running', UTC_TIMESTAMP(3))",
-				f.Version, f.File, f.Checksum, o.Executor)
+			r, err := tx.ExecContext(ctx, "INSERT INTO "+s.audit+" (service, version, filename, checksum, duration_ms, executor, action, status, started_at) VALUES (?, ?, ?, ?, 0, ?, 'apply', 'running', UTC_TIMESTAMP(3))",
+				o.Service, f.Version, f.File, f.Checksum, o.Executor)
 			if err != nil {
 				return err
 			}
@@ -687,18 +766,38 @@ func (s *migrationSession) recordFailure(f Migration, id int64, took time.Durati
 	}
 }
 
-func (s *migrationSession) createTables(ctx context.Context, st *migrationState) error {
+// serviceColumn is how both record tables name the service: compared byte by
+// byte, so that two names never share a history.
+const serviceColumn = "service VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL"
+
+// createTables makes the two record tables, which the services of a database
+// share, and gives another tool's schema_migrations (version, dirty) the
+// service column. It is the only step under the lock of the database: two
+// services that migrate a database for the first time at the same moment
+// would otherwise both create or alter the tables.
+func (s *migrationSession) createTables(ctx context.Context) error {
 	if err := s.check(ctx); err != nil {
 		return err
 	}
-	if !st.hasVersions {
-		if _, err := s.conn.ExecContext(ctx, "CREATE TABLE "+s.versions+" (version BIGINT NOT NULL PRIMARY KEY, dirty BOOLEAN NOT NULL) ENGINE=InnoDB"); err != nil {
-			return fmt.Errorf("mysqlx: create schema_migrations: %w", err)
-		}
+	var got sql.NullInt64
+	if err := s.conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 30)", s.schemaLock).Scan(&got); err != nil {
+		return fmt.Errorf("mysqlx: lock the migration tables: %w", err)
 	}
-	if !st.hasAudit {
-		if _, err := s.conn.ExecContext(ctx, "CREATE TABLE "+s.audit+` (
+	if !got.Valid || got.Int64 != 1 {
+		return fmt.Errorf("mysqlx: another migration is creating the migration tables of database %s (waited 30s)", s.database)
+	}
+	defer func() {
+		clean, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = s.conn.ExecContext(clean, "DO RELEASE_LOCK(?)", s.schemaLock)
+	}()
+
+	if _, err := s.conn.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+s.versions+" ("+serviceColumn+" PRIMARY KEY, version BIGINT NOT NULL, dirty BOOLEAN NOT NULL) ENGINE=InnoDB"); err != nil {
+		return fmt.Errorf("mysqlx: create schema_migrations: %w", err)
+	}
+	if _, err := s.conn.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+s.audit+` (
   id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  `+serviceColumn+`,
   version BIGINT NOT NULL,
   filename VARCHAR(255) NOT NULL,
   checksum CHAR(64) NOT NULL,
@@ -709,12 +808,22 @@ func (s *migrationSession) createTables(ctx context.Context, st *migrationState)
   error TEXT NULL,
   started_at DATETIME(3) NOT NULL,
   finished_at DATETIME(3) NULL,
-  KEY idx_schema_migrations_audit_version (version)
+  KEY idx_schema_migrations_audit_service (service, version)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`); err != nil {
-			return fmt.Errorf("mysqlx: create schema_migrations_audit: %w", err)
+		return fmt.Errorf("mysqlx: create schema_migrations_audit: %w", err)
+	}
+	byService, err := s.serviceColumns(ctx)
+	if err != nil {
+		return err
+	}
+	if !byService["schema_migrations"] {
+		// Another tool's table: its record, if it has one, gets the empty
+		// service name, which the baseline that adopts it removes.
+		if _, err := s.conn.ExecContext(ctx, "ALTER TABLE "+s.versions+" ADD COLUMN "+serviceColumn+" FIRST, DROP PRIMARY KEY, ADD PRIMARY KEY (service)"); err != nil {
+			return fmt.Errorf("mysqlx: add the service column to schema_migrations: %w", err)
 		}
 	}
-	return nil
+	return s.check(ctx)
 }
 
 func (s *migrationSession) tx(ctx context.Context, fn func(*sql.Tx) error) error {
@@ -730,19 +839,19 @@ func (s *migrationSession) tx(ctx context.Context, fn func(*sql.Tx) error) error
 }
 
 func (s *migrationSession) setVersion(ctx context.Context, tx *sql.Tx, version int64, dirty bool) error {
-	if _, err := tx.ExecContext(ctx, "DELETE FROM "+s.versions); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM "+s.versions+" WHERE service = ?", s.opts.Service); err != nil {
 		return err
 	}
 	if version == 0 && !dirty {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, "INSERT INTO "+s.versions+" (version, dirty) VALUES (?, ?)", version, dirty)
+	_, err := tx.ExecContext(ctx, "INSERT INTO "+s.versions+" (service, version, dirty) VALUES (?, ?, ?)", s.opts.Service, version, dirty)
 	return err
 }
 
 func (s *migrationSession) addAudit(ctx context.Context, tx *sql.Tx, f Migration, action, status string) error {
-	_, err := tx.ExecContext(ctx, "INSERT INTO "+s.audit+" (version, filename, checksum, duration_ms, executor, action, status, started_at, finished_at) VALUES (?, ?, ?, 0, ?, ?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))",
-		f.Version, f.File, f.Checksum, s.opts.Executor, action, status)
+	_, err := tx.ExecContext(ctx, "INSERT INTO "+s.audit+" (service, version, filename, checksum, duration_ms, executor, action, status, started_at, finished_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))",
+		s.opts.Service, f.Version, f.File, f.Checksum, s.opts.Executor, action, status)
 	return err
 }
 
@@ -758,7 +867,7 @@ func (s *migrationSession) baseline(ctx context.Context, st *migrationState) (Mi
 	v := *s.opts.Baseline
 	res := MigrationResult{Version: st.current}
 	if st.hasApplied {
-		return res, errors.New("mysqlx: this database is already managed by the migration executor; a baseline is only for the first adoption")
+		return res, fmt.Errorf("mysqlx: the migrations of service %s are already managed by the migration executor in this database; a baseline is only for the first adoption", s.opts.Service)
 	}
 	if st.dirty && !st.managed {
 		return res, fmt.Errorf("%w at version %d; a dirty database cannot be baselined, repair it with the tool that recorded it", ErrMigrationDirty, st.current)
@@ -777,13 +886,17 @@ func (s *migrationSession) baseline(ctx context.Context, st *migrationState) (Mi
 			return res, fmt.Errorf("mysqlx: baseline version %d has no migration file in %s", v, s.opts.Dir)
 		}
 	}
-	if err := s.createTables(ctx, st); err != nil {
+	if err := s.createTables(ctx); err != nil {
 		return res, err
 	}
 	if err := s.check(ctx); err != nil {
 		return res, err
 	}
 	err := s.tx(ctx, func(tx *sql.Tx) error {
+		// The record of another tool, adopted by this baseline.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+s.versions+" WHERE service = ''"); err != nil {
+			return err
+		}
 		if v == 0 {
 			if err := s.addAudit(ctx, tx, Migration{}, "baseline", "applied"); err != nil {
 				return err

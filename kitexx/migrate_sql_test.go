@@ -146,14 +146,14 @@ func TestMigrationCommandSources(t *testing.T) {
 	check := func(db string) {
 		t.Helper()
 		var version, dirty int
-		if err := admin.QueryRow("SELECT version, dirty FROM `"+db+"`.schema_migrations").Scan(&version, &dirty); err != nil {
+		if err := admin.QueryRow("SELECT version, dirty FROM `"+db+"`.schema_migrations WHERE service = 'ser-order'").Scan(&version, &dirty); err != nil {
 			t.Fatalf("%s: %v", db, err)
 		}
 		if version != 1 || dirty != 0 {
 			t.Fatalf("%s: version %d dirty %d", db, version, dirty)
 		}
 		var executor string
-		if err := admin.QueryRow("SELECT executor FROM `" + db + "`.schema_migrations_audit").Scan(&executor); err != nil {
+		if err := admin.QueryRow("SELECT executor FROM `" + db + "`.schema_migrations_audit WHERE service = 'ser-order'").Scan(&executor); err != nil {
 			t.Fatal(err)
 		}
 		if executor != "release-pipeline" {
@@ -236,5 +236,71 @@ func TestMigrationRefusedInTakeover(t *testing.T) {
 	exit, ok := err.(*exec.ExitError)
 	if !ok || exit.ExitCode() != 1 || !strings.Contains(string(out), "migrations are refused in takeover mode") {
 		t.Fatalf("takeover migration: err=%v output=%s", err, out)
+	}
+}
+
+// The post-deploy check asks about this service's migrations: the record
+// table is shared by the services of a database, and one service's dirty
+// migration is not another's failed deployment.
+func TestVerifyMigrationsCleanIsPerService(t *testing.T) {
+	root := os.Getenv("MYSQL_TEST_DSN_ROOT")
+	if root == "" {
+		if os.Getenv("TESTX_REQUIRE_MYSQL") == "1" {
+			t.Fatal("TESTX_REQUIRE_MYSQL=1 but MYSQL_TEST_DSN_ROOT is not set")
+		}
+		t.Skip("MYSQL_TEST_DSN_ROOT not set")
+	}
+	zlogtest.Discard(t)
+	dsn, err := gomysql.ParseDSN(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := sql.Open("mysql", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	name := fmt.Sprintf("verify_migrations_%d", time.Now().UnixNano())
+	if _, err := admin.Exec("CREATE DATABASE `" + name + "`"); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec("DROP DATABASE IF EXISTS `" + name + "`")
+	ctx := context.Background()
+	db, err := mysqlx.Open(ctx, mysqlx.Target{Addr: dsn.Addr, DB: name, User: dsn.User, Password: dsn.Passwd}, mysqlx.Config{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mysqlx.Close(db)
+
+	if err := migrationsClean(ctx, db, "ser-order"); err != nil {
+		t.Fatalf("no record table: %v", err)
+	}
+	// Another tool's table: version and dirty, no service.
+	if err := db.Exec("CREATE TABLE schema_migrations (version BIGINT NOT NULL PRIMARY KEY, dirty BOOLEAN NOT NULL)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO schema_migrations VALUES (3, 1)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := migrationsClean(ctx, db, "ser-order"); err == nil || !strings.Contains(err.Error(), "dirty") {
+		t.Fatalf("another tool's dirty record: %v", err)
+	}
+	if err := db.Exec("DROP TABLE schema_migrations").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "000001_fail.up.sql"), []byte("INSERT INTO missing_table VALUES (1);"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target := mysqlx.Target{Addr: dsn.Addr, DB: name, User: dsn.User, Password: dsn.Passwd}
+	if _, err := mysqlx.Migrate(ctx, target, mysqlx.MigrationOptions{Service: "ser-member", Dir: dir}); err == nil {
+		t.Fatal("the failing migration succeeded")
+	}
+	if err := migrationsClean(ctx, db, "ser-member"); err == nil || !strings.Contains(err.Error(), "dirty") {
+		t.Fatalf("the service whose migration failed: %v", err)
+	}
+	if err := migrationsClean(ctx, db, "ser-order"); err != nil {
+		t.Fatalf("a service that shares the database: %v", err)
 	}
 }
