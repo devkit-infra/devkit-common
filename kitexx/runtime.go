@@ -98,6 +98,9 @@ const infraDataID = "infra.yaml"
 // anywhere: a service whose database is not there does not take traffic, it
 // fails to start and says why.
 func NewRuntime(cfg Config) (*Runtime, error) {
+	if err := validateIdentityConfig(cfg); err != nil {
+		return nil, err
+	}
 	if err := Bootstrap(&cfg); err != nil {
 		return nil, err
 	}

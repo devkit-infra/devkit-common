@@ -19,18 +19,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/devkit-infra/devkit-common/config"
-	"github.com/devkit-infra/devkit-common/zlog"
 )
 
 // Realm is the kind of principal a token stands for. Each gateway accepts
@@ -75,7 +74,8 @@ type Config struct {
 	// issuer without a private key) and accepted. Leave it empty once every
 	// live token is EdDSA, so that nothing holding it can mint tokens.
 	Secret string `yaml:"secret"`
-	// Issuer is the `iss` claim, default "sportsbook".
+	// Issuer is the `iss` claim, required when auth is enabled. Empty takes
+	// the environment variable AUTH_JWT_ISSUER.
 	Issuer string `yaml:"issuer"`
 	// Realm is the principal kind this gateway accepts: member, admin,
 	// agent, or a realm of the project's own (see Realm). Required for a
@@ -92,16 +92,22 @@ type Config struct {
 }
 
 const (
-	defaultIssuer     = "sportsbook"
 	defaultAccessTTL  = 15 * time.Minute
 	defaultRefreshTTL = 30 * 24 * time.Hour
 )
 
 func (c Config) issuer() string {
-	if c.Issuer == "" {
-		return defaultIssuer
+	if issuer := strings.TrimSpace(c.Issuer); issuer != "" {
+		return issuer
 	}
-	return c.Issuer
+	return strings.TrimSpace(os.Getenv("AUTH_JWT_ISSUER"))
+}
+
+func (c Config) requireIssuer() error {
+	if c.issuer() == "" {
+		return fmt.Errorf("authx: auth.issuer is required (or AUTH_JWT_ISSUER); use the same value in the authentication service, gateways and RPC services")
+	}
+	return nil
 }
 
 func (c Config) singleSession() bool { return c.SingleSession == nil || *c.SingleSession }
@@ -110,6 +116,9 @@ func (c Config) singleSession() bool { return c.SingleSession == nil || *c.Singl
 func (c Config) Validate(verifier bool) error {
 	if !c.Enabled {
 		return nil
+	}
+	if err := c.requireIssuer(); err != nil {
+		return err
 	}
 	k, err := loadKeys(c)
 	if err != nil {
@@ -264,16 +273,6 @@ type Issuer struct {
 	now  func() time.Time
 }
 
-var defaultIssuerWarnOnce sync.Once
-
-func warnDefaultIssuer(cfg Config) {
-	if cfg.Issuer == "" && !config.IsLocal() {
-		defaultIssuerWarnOnce.Do(func() {
-			zlog.Warn("auth.issuer is not set; using legacy default \"sportsbook\" — set auth.issuer explicitly in conf/<env>.yaml so projects do not share an issuer")
-		})
-	}
-}
-
 // NewIssuer builds the Issuer of the authentication service.
 func NewIssuer(cfg Config, rdb *redis.Client) (*Issuer, error) {
 	if err := cfg.Validate(false); err != nil {
@@ -282,7 +281,10 @@ func NewIssuer(cfg Config, rdb *redis.Client) (*Issuer, error) {
 	if rdb == nil {
 		return nil, fmt.Errorf("authx: the issuer needs Redis (redis.enabled) for sessions")
 	}
-	warnDefaultIssuer(cfg)
+	if err := cfg.requireIssuer(); err != nil {
+		return nil, err
+	}
+	cfg.Issuer = cfg.issuer()
 	k, _ := loadKeys(cfg) // Validate read them already
 	return &Issuer{cfg: cfg, keys: k, rdb: rdb, now: time.Now}, nil
 }
@@ -610,6 +612,9 @@ func revoked(ctx context.Context, rdb *redis.Client, sid string) error {
 // is not accepted.
 func parse(k keys, issuer, token string, opts ...jwt.ParserOption) (*claims, error) {
 	var c claims
+	if strings.TrimSpace(issuer) == "" {
+		return nil, ErrInvalidToken
+	}
 	_, err := jwt.ParseWithClaims(token, &c, func(t *jwt.Token) (any, error) {
 		switch t.Method {
 		case jwt.SigningMethodEdDSA:
@@ -647,7 +652,10 @@ func NewVerifier(cfg Config, rdb *redis.Client) (*Verifier, error) {
 	if rdb == nil {
 		return nil, fmt.Errorf("authx: the verifier needs Redis (redis.enabled) to check sessions")
 	}
-	warnDefaultIssuer(cfg)
+	if err := cfg.requireIssuer(); err != nil {
+		return nil, err
+	}
+	cfg.Issuer = cfg.issuer()
 	k, _ := loadKeys(cfg) // Validate read them already
 	return &Verifier{cfg: cfg, keys: k, rdb: rdb}, nil
 }
@@ -701,8 +709,12 @@ type TokenChecker struct {
 const CheckLeeway = 30 * time.Second
 
 // NewTokenChecker builds a checker from public keys (base64 Ed25519, as
-// auth.public_keys) and the issuer ("" = the default).
+// auth.public_keys) and the issuer ("" takes AUTH_JWT_ISSUER; required).
 func NewTokenChecker(publicKeys []string, issuer string) (*TokenChecker, error) {
+	c := Config{Issuer: issuer}
+	if err := c.requireIssuer(); err != nil {
+		return nil, err
+	}
 	k, err := loadKeys(Config{PublicKeys: publicKeys})
 	if err != nil {
 		return nil, err
@@ -710,7 +722,7 @@ func NewTokenChecker(publicKeys []string, issuer string) (*TokenChecker, error) 
 	if len(k.public) == 0 {
 		return nil, fmt.Errorf("authx: a token checker needs at least one public key (AUTH_JWT_PUBLIC_KEY)")
 	}
-	return &TokenChecker{keys: k, issuer: Config{Issuer: issuer}.issuer()}, nil
+	return &TokenChecker{keys: k, issuer: c.issuer()}, nil
 }
 
 // Check returns who the token is for, or ErrInvalidToken.

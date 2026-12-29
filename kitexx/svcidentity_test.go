@@ -57,7 +57,7 @@ func newFakeCluster(t *testing.T) *fakeCluster {
 			t.Fatal(err)
 		}
 	}
-	c.cfg = ServiceIdentityConfig{Dir: c.dir, JWKSURL: c.srv.URL + "/openid/v1/jwks", Issuer: "https://kubernetes.default.svc.cluster.local",
+	c.cfg = ServiceIdentityConfig{Dir: c.dir, Audience: "sportsbook-rpc", JWKSURL: c.srv.URL + "/openid/v1/jwks", Issuer: "https://kubernetes.default.svc.cluster.local",
 		Namespaces: []string{"sportsbook-dev", "sportsbook-dev-provider"}}
 	return c
 }
@@ -182,10 +182,10 @@ func TestClientServiceToken(t *testing.T) {
 // In takeover mode the client reads devkit's token beside the marker and the
 // server checks nothing; a marker of another service changes nothing.
 func TestTakeoverIdentity(t *testing.T) {
-	cfg := Config{ServiceIdentity: ServiceIdentityConfig{Mode: IdentityEnforce}}
+	cfg := Config{ServiceIdentity: ServiceIdentityConfig{Mode: IdentityEnforce, Dir: "/var/run/secrets/shop", Audience: "shop-rpc"}}
 	cfg.Service.Name = "ser-member"
 	server, path := takeoverIdentity(cfg, nil)
-	if server.Mode != IdentityEnforce || path != "/var/run/secrets/sportsbook/rpc-token" {
+	if server.Mode != IdentityEnforce || path != "/var/run/secrets/shop/rpc-token" {
 		t.Fatalf("pod: %q %q", server.Mode, path)
 	}
 	m := &config.TakeoverMarker{Service: "ser-member", Path: "/w/ser-member/.devkit/takeover.json"}

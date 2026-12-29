@@ -968,6 +968,7 @@ Every record and span carries `version`: `log.version` from the configuration, e
 ```yaml
 auth:
   enabled: true
+  issuer: shop                               # required: the same in the authentication service, gateways and RPC services
   private_key: "${AUTH_JWT_PRIVATE_KEY}"     # the authentication service only: Ed25519 seed (base64), signs EdDSA tokens
   public_keys: ["${AUTH_JWT_PUBLIC_KEY}"]    # gateways: verifying keys (not secret); two while rotating
   # secret: "${AUTH_JWT_SECRET}"             # the legacy shared HS256 key: only while migrating; set, HS256 is signed / accepted
@@ -984,6 +985,29 @@ github.com/devkit-infra/devkit-common/cmd/authkey@latest` makes a pair. The lega
 shared HS256 `secret` is for the migration: a gateway with both accepts both;
 once the last HS256 token has expired (access_ttl) remove it everywhere.
 Refresh tokens are not JWTs, so the switch logs nobody out.
+
+**Required identity settings (devkit-common v0.86.0)**: there is no default
+issuer for user tokens. When `auth.enabled` is true, `auth.issuer` is required;
+when `identity.mode` is `log` or `enforce`, `identity.issuer` is required. Use
+the same value in the authentication service, gateways and RPC services. An
+empty value takes `AUTH_JWT_ISSUER`. Surrounding whitespace is removed from
+configured issuer values and from the environment variable. When `service_identity.mode` is `log` or
+`enforce`, `service_identity.dir` and `service_identity.audience` are required;
+empty values take `SERVICE_IDENTITY_DIR` and `SERVICE_IDENTITY_AUDIENCE`.
+Explicit configuration wins over these environment variables. Disabled
+features need none of them. The cluster issuer `service_identity.issuer`
+keeps its Kubernetes default.
+
+Before upgrading to v0.86.0, set these values in every environment's
+configuration or in the deployment environment. This includes deployments
+that enable checks only through `IDENTITY_CHECK` or `SERVICE_IDENTITY`:
+`kitexx.NewRuntime` fails at start when a required value is missing.
+Callers that send a service token need `service_identity.dir` (or
+`SERVICE_IDENTITY_DIR`) even when their own service identity check is off;
+without a directory they send no token. To preserve existing tokens and
+mounts, explicitly configure the previous values (`sportsbook`,
+`sportsbook-rpc`, `/var/run/secrets/sportsbook`). Changing the issuer
+invalidates previously issued access tokens.
 
 **The login a call claims, checked downstream (`identity:`)**: a gateway
 puts the login (uid, realm, session) into the call chain's metainfo, which
@@ -1034,8 +1058,8 @@ method in the rules of every conf profile.
 **Service identity (`service_identity:`)**: the caller's service name that
 callers: matches is written by the caller in the TTHeader, so it can be
 forged. Every pod mounts a projected token the cluster signs for its own
-ServiceAccount (audience `sportsbook-rpc`, by default
-`/var/run/secrets/sportsbook/rpc-token`, beside `api-token` and `ca.crt` to
+ServiceAccount (audience `service_identity.audience`, stored as
+`<service_identity.dir>/rpc-token`, beside `api-token` and `ca.crt` to
 read the cluster's keys); the client attaches it to every call (one hop)
 and the server checks it locally against the cluster's OIDC keys:
 signature, issuer, audience, expiry, an allowed namespace, and a

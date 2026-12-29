@@ -34,7 +34,7 @@ import (
 // TTHeader (what callers: matches) is whatever the caller writes, so anything
 // that can reach a service could call it as any other. Every pod therefore
 // carries a token the cluster signs for its own ServiceAccount (a projected
-// token with the audience sportsbook-rpc, an hour long, rotated by the
+// token with the configured audience, an hour long, rotated by the
 // kubelet); the client attaches it to every call (one hop, not passed on) and
 // the server checks it locally against the cluster's public keys (OIDC JWKS):
 // signature, issuer, audience, expiry, and a ServiceAccount in an allowed
@@ -42,7 +42,7 @@ import (
 // matches the proven name.
 //
 // 服务身份：证明是谁在调。TTHeader 里的调用方服务名（callers: 按它放行）是调用方自己写的，能连上服务的程序就能冒充别的服务。
-// 所以每个 Pod 带一个集群为它自己的 ServiceAccount 签发的令牌（投射令牌，受众 sportsbook-rpc，一小时，kubelet 轮换）；
+// 所以每个 Pod 带一个集群为它自己的 ServiceAccount 签发的令牌（投射令牌，受众由配置指定，一小时，kubelet 轮换）；
 // 客户端每次调用附上它（只到下一跳，不往后传），服务端用集群公钥（OIDC JWKS）在本地核对：签名、签发方、受众、过期、
 // 允许的 namespace 里名字等于调用方服务名的 ServiceAccount。核对通过后 callers: 按核对出的名字判断。
 
@@ -54,9 +54,12 @@ type ServiceIdentityConfig struct {
 	Mode string `yaml:"mode"`
 	// Dir holds the projected files: rpc-token (the token attached to
 	// calls), api-token and ca.crt (to read the cluster's public keys).
-	// Default /var/run/secrets/sportsbook.
+	// Required when enabled. Empty takes SERVICE_IDENTITY_DIR. A client
+	// attaches the token whenever a directory is configured, also when its
+	// own server-side mode is off.
 	Dir string `yaml:"dir"`
-	// Audience of the rpc-token, default "sportsbook-rpc".
+	// Audience of the rpc-token, required when enabled. Empty takes
+	// SERVICE_IDENTITY_AUDIENCE.
 	Audience string `yaml:"audience"`
 	// Issuer of the cluster's ServiceAccount tokens, default
 	// "https://kubernetes.default.svc.cluster.local".
@@ -74,11 +77,9 @@ type ServiceIdentityConfig struct {
 const SvcTokenKey = "SVCTOKEN"
 
 const (
-	defaultIdentityDir      = "/var/run/secrets/sportsbook"
-	defaultIdentityAudience = "sportsbook-rpc"
-	defaultIdentityIssuer   = "https://kubernetes.default.svc.cluster.local"
-	defaultJWKSURL          = "https://kubernetes.default.svc/openid/v1/jwks"
-	saSubjectPrefix         = "system:serviceaccount:"
+	defaultIdentityIssuer = "https://kubernetes.default.svc.cluster.local"
+	defaultJWKSURL        = "https://kubernetes.default.svc/openid/v1/jwks"
+	saSubjectPrefix       = "system:serviceaccount:"
 )
 
 func (c ServiceIdentityConfig) mode() string {
@@ -96,19 +97,43 @@ func (c ServiceIdentityConfig) dir() string {
 	if c.Dir != "" {
 		return c.Dir
 	}
-	return defaultIdentityDir
+	return os.Getenv("SERVICE_IDENTITY_DIR")
 }
 
 func (c ServiceIdentityConfig) audience() string {
 	if c.Audience != "" {
 		return c.Audience
 	}
-	return defaultIdentityAudience
+	return os.Getenv("SERVICE_IDENTITY_AUDIENCE")
+}
+
+// validate checks the values an enabled service identity needs, before any
+// file or network access.
+func (c ServiceIdentityConfig) validate() error {
+	mode := c.mode()
+	if mode != IdentityLog && mode != IdentityEnforce {
+		return nil
+	}
+	var missing []string
+	if strings.TrimSpace(c.dir()) == "" {
+		missing = append(missing, "service_identity.dir (or SERVICE_IDENTITY_DIR)")
+	}
+	if strings.TrimSpace(c.audience()) == "" {
+		missing = append(missing, "service_identity.audience (or SERVICE_IDENTITY_AUDIENCE)")
+	}
+	if strings.TrimSpace(c.issuer()) == "" {
+		missing = append(missing, "service_identity.issuer")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("kitexx: service_identity.mode %s requires %s", mode, strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 func (c ServiceIdentityConfig) issuer() string {
 	if c.Issuer != "" {
-		return c.Issuer
+		// A whitespace-only value stays empty, so validation refuses it.
+		return strings.TrimSpace(c.Issuer)
 	}
 	return defaultIdentityIssuer
 }
@@ -168,6 +193,9 @@ type svcTokenFile struct {
 }
 
 func (f *svcTokenFile) get() string {
+	if f.path == "" {
+		return ""
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if time.Since(f.read) < time.Minute && f.tok != "" {
@@ -183,7 +211,14 @@ func (f *svcTokenFile) get() string {
 // (one hop). Without the file (a laptop, a pod without the projected
 // volume) it attaches nothing.
 func ClientServiceToken(cfg ServiceIdentityConfig) endpoint.Middleware {
-	return clientServiceToken(filepath.Join(cfg.dir(), "rpc-token"))
+	return clientServiceToken(serviceTokenPath(cfg))
+}
+
+func serviceTokenPath(cfg ServiceIdentityConfig) string {
+	if dir := cfg.dir(); strings.TrimSpace(dir) != "" {
+		return filepath.Join(dir, "rpc-token")
+	}
+	return ""
 }
 
 // TakeoverTokenSuffix: in takeover mode devkit keeps a token of the taken-over
@@ -201,7 +236,7 @@ const TakeoverTokenSuffix = ".rpc-token"
 // the path of the client's token.
 func takeoverIdentity(cfg Config, m *config.TakeoverMarker) (server ServiceIdentityConfig, tokenPath string) {
 	server = cfg.ServiceIdentity
-	tokenPath = filepath.Join(server.dir(), "rpc-token")
+	tokenPath = serviceTokenPath(server)
 	if m != nil && m.Service == cfg.Service.Name {
 		server.Mode = IdentityOff
 		tokenPath = m.Path + TakeoverTokenSuffix
@@ -387,6 +422,9 @@ func ServiceIdentityCheck(cfg ServiceIdentityConfig) (endpoint.Middleware, error
 	case IdentityLog, IdentityEnforce:
 	default:
 		return nil, fmt.Errorf("kitexx: service_identity.mode %q: off, log or enforce", mode)
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
 	keys, err := newJWKS(cfg.jwksURL(), cfg.dir())
 	if err != nil {

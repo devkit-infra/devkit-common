@@ -23,13 +23,13 @@ func TestIdentityRequireLogin(t *testing.T) {
 	srv := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
 	t.Cleanup(func() { rdb.Close() })
-	iss, err := authx.NewIssuer(authx.Config{Enabled: true, PrivateKey: priv}, rdb)
+	iss, err := authx.NewIssuer(authx.Config{Enabled: true, Issuer: "shop", PrivateKey: priv}, rdb)
 	if err != nil {
 		t.Fatal(err)
 	}
 	bg := context.Background()
-	memberVer, _ := authx.NewVerifier(authx.Config{Enabled: true, Realm: authx.RealmMember, PublicKeys: []string{pub}}, rdb)
-	adminVer, _ := authx.NewVerifier(authx.Config{Enabled: true, Realm: authx.RealmAdmin, PublicKeys: []string{pub}}, rdb)
+	memberVer, _ := authx.NewVerifier(authx.Config{Enabled: true, Issuer: "shop", Realm: authx.RealmMember, PublicKeys: []string{pub}}, rdb)
+	adminVer, _ := authx.NewVerifier(authx.Config{Enabled: true, Issuer: "shop", Realm: authx.RealmAdmin, PublicKeys: []string{pub}}, rdb)
 	mtk, _ := iss.Login(bg, authx.RealmMember, 7)
 	member, err := memberVer.Verify(bg, mtk.AccessToken)
 	if err != nil {
@@ -68,7 +68,7 @@ func TestIdentityRequireLogin(t *testing.T) {
 	}
 	gateways := map[string]string{"ser-api": "member", "ser-admin-api": "admin"}
 	for _, rl := range []string{IdentityLog, IdentityEnforce} {
-		mw, err := IdentityCheck(IdentityConfig{Mode: IdentityEnforce, RequireLogin: rl, Gateways: gateways, Anonymous: []string{"Register"}, PublicKeys: []string{pub}})
+		mw, err := IdentityCheck(IdentityConfig{Mode: IdentityEnforce, Issuer: "shop", RequireLogin: rl, Gateways: gateways, Anonymous: []string{"Register"}, PublicKeys: []string{pub}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,20 +88,20 @@ func TestIdentityRequireLogin(t *testing.T) {
 	}
 
 	// the configuration: require_login needs mode on and a gateway list; "*" in anonymous covers every method
-	if _, err := IdentityCheck(IdentityConfig{Mode: IdentityLog, RequireLogin: IdentityEnforce, Gateways: gateways, PublicKeys: []string{pub}}); err == nil {
+	if _, err := IdentityCheck(IdentityConfig{Mode: IdentityLog, Issuer: "shop", RequireLogin: IdentityEnforce, Gateways: gateways, PublicKeys: []string{pub}}); err == nil {
 		t.Fatal("require_login enforce with mode log accepted")
 	}
 	if _, err := IdentityCheck(IdentityConfig{RequireLogin: IdentityLog, Gateways: gateways, PublicKeys: []string{pub}}); err == nil {
 		t.Fatal("require_login without mode accepted")
 	}
 	t.Setenv("IDENTITY_GATEWAYS", "")
-	if _, err := IdentityCheck(IdentityConfig{Mode: IdentityEnforce, RequireLogin: IdentityEnforce, PublicKeys: []string{pub}}); err == nil {
+	if _, err := IdentityCheck(IdentityConfig{Mode: IdentityEnforce, Issuer: "shop", RequireLogin: IdentityEnforce, PublicKeys: []string{pub}}); err == nil {
 		t.Fatal("require_login without gateways accepted")
 	}
-	if _, err := IdentityCheck(IdentityConfig{Mode: IdentityEnforce, RequireLogin: IdentityEnforce, Gateways: map[string]string{"ser-api": "Member!"}, PublicKeys: []string{pub}}); err == nil {
+	if _, err := IdentityCheck(IdentityConfig{Mode: IdentityEnforce, Issuer: "shop", RequireLogin: IdentityEnforce, Gateways: map[string]string{"ser-api": "Member!"}, PublicKeys: []string{pub}}); err == nil {
 		t.Fatal("a bad realm name accepted")
 	}
-	mw, err := IdentityCheck(IdentityConfig{Mode: IdentityEnforce, RequireLogin: IdentityEnforce, Gateways: gateways, Anonymous: []string{"*"}, PublicKeys: []string{pub}})
+	mw, err := IdentityCheck(IdentityConfig{Mode: IdentityEnforce, Issuer: "shop", RequireLogin: IdentityEnforce, Gateways: gateways, Anonymous: []string{"*"}, PublicKeys: []string{pub}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestIdentityRequireLogin(t *testing.T) {
 	t.Setenv("IDENTITY_REQUIRE_LOGIN", IdentityEnforce)
 	t.Setenv("IDENTITY_GATEWAYS", "ser-api=member, ser-admin-api=admin,ser-finance-admin-api=finance_admin")
 	t.Setenv("AUTH_JWT_PUBLIC_KEY", pub)
-	mw, err = IdentityCheck(IdentityConfig{})
+	mw, err = IdentityCheck(IdentityConfig{Issuer: "shop"})
 	if err != nil {
 		t.Fatal(err)
 	}

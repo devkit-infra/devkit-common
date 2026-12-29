@@ -23,11 +23,11 @@ func TestIdentityCheck(t *testing.T) {
 	srv := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
 	t.Cleanup(func() { rdb.Close() })
-	iss, err := authx.NewIssuer(authx.Config{Enabled: true, PrivateKey: priv}, rdb)
+	iss, err := authx.NewIssuer(authx.Config{Enabled: true, Issuer: "shop", PrivateKey: priv}, rdb)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ver, _ := authx.NewVerifier(authx.Config{Enabled: true, Realm: authx.RealmAdmin, PublicKeys: []string{pub}}, rdb)
+	ver, _ := authx.NewVerifier(authx.Config{Enabled: true, Issuer: "shop", Realm: authx.RealmAdmin, PublicKeys: []string{pub}}, rdb)
 	tk, _ := iss.Login(context.Background(), authx.RealmAdmin, 7)
 	id, err := ver.Verify(context.Background(), tk.AccessToken)
 	if err != nil {
@@ -35,7 +35,7 @@ func TestIdentityCheck(t *testing.T) {
 	}
 	other, _ := iss.Login(context.Background(), authx.RealmAdmin, 8)
 	otherPriv, _, _ := authx.GenerateKey()
-	stranger, _ := authx.NewIssuer(authx.Config{Enabled: true, PrivateKey: otherPriv}, rdb)
+	stranger, _ := authx.NewIssuer(authx.Config{Enabled: true, Issuer: "shop", PrivateKey: otherPriv}, rdb)
 	foreign, _ := stranger.Login(context.Background(), authx.RealmAdmin, 7)
 
 	gateway := func(claim authx.Identity, token string) context.Context {
@@ -61,7 +61,7 @@ func TestIdentityCheck(t *testing.T) {
 		{"garbage", gateway(id, "a.b.c"), false},
 	}
 	for _, mode := range []string{IdentityLog, IdentityEnforce} {
-		mw, err := IdentityCheck(IdentityConfig{Mode: mode, PublicKeys: []string{pub}})
+		mw, err := IdentityCheck(IdentityConfig{Mode: mode, Issuer: "shop", PublicKeys: []string{pub}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -95,7 +95,7 @@ func TestIdentityCheck(t *testing.T) {
 	// the environment: IDENTITY_CHECK and AUTH_JWT_PUBLIC_KEY fill an empty section
 	t.Setenv("IDENTITY_CHECK", IdentityEnforce)
 	t.Setenv("AUTH_JWT_PUBLIC_KEY", pub)
-	mw, err := IdentityCheck(IdentityConfig{})
+	mw, err := IdentityCheck(IdentityConfig{Issuer: "shop"})
 	if err != nil {
 		t.Fatal(err)
 	}

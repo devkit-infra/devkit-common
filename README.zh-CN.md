@@ -614,6 +614,7 @@ IDL 侧是 `common.Money {string amount, string currency}`（项目的 `idl/comm
 ```yaml
 auth:
   enabled: true
+  issuer: shop                               # 必填：认证服务、网关和 RPC 服务使用同一个值
   private_key: "${AUTH_JWT_PRIVATE_KEY}"     # 只有认证服务：Ed25519 种子（base64），用它签 EdDSA 令牌
   public_keys: ["${AUTH_JWT_PUBLIC_KEY}"]    # 网关：验签用的公钥（不保密），轮换时列两个
   # secret: "${AUTH_JWT_SECRET}"             # 旧的 HS256 共用密钥：只在迁移期间填，填了才签 / 认 HS256
@@ -626,6 +627,18 @@ auth:
 访问令牌用 Ed25519 签名（EdDSA，头里带 `kid`）：私钥只在认证服务里，网关只有公钥，所以攻破任何一个网关都签不出令牌。
 `go run github.com/devkit-infra/devkit-common/cmd/authkey@latest` 生成一对。旧的 HS256 共用密钥（`secret`）只为迁移保留：网关同时配着它和
 公钥时两种都认，等最后一个 HS256 令牌过期（access_ttl）就从所有服务拿掉；刷新令牌不是 JWT，切换不用大家重新登录。
+
+**必填的身份配置（devkit-common v0.86.0）**：用户令牌没有默认签发方。`auth.enabled` 为 true 时必须设置 `auth.issuer`；
+`identity.mode` 为 `log` 或 `enforce` 时必须设置 `identity.issuer`。认证服务、网关和 RPC 服务使用同一个值。
+留空时取 `AUTH_JWT_ISSUER`。`service_identity.mode` 为 `log` 或 `enforce` 时必须设置 `service_identity.dir` 和
+`service_identity.audience`；留空时分别取 `SERVICE_IDENTITY_DIR` 和 `SERVICE_IDENTITY_AUDIENCE`。
+显式配置优先于这些环境变量。未开启的功能不需要这些值。集群签发方 `service_identity.issuer` 保留 Kubernetes 默认值。
+
+升级到 v0.86.0 之前，请在每个环境的配置或部署环境中设置这些值。只通过 `IDENTITY_CHECK` 或 `SERVICE_IDENTITY`
+开启检查的部署也一样：缺少必填值时 `kitexx.NewRuntime` 会启动失败。
+发送服务令牌的调用方需要设置 `service_identity.dir`（或 `SERVICE_IDENTITY_DIR`），即使它自身的服务身份检查是关闭的；
+没有目录时不会发送令牌。若要继续使用现有令牌和挂载，请显式配置以前的值（`sportsbook`、
+`sportsbook-rpc`、`/var/run/secrets/sportsbook`）。更改签发方会使之前签发的 access 令牌失效。
 
 **下游核对登录者（`identity:`）**：网关把登录者（uid、realm、会话）放进调用链的 metainfo 往下传，但 metainfo 是调用方自己写的，
 能连上某个服务的程序就能冒充任何人。所以网关也把用户的访问令牌一起传下去（`kitexx.Token(ctx)`），RPC 服务用公钥核对：令牌有效，
@@ -647,7 +660,7 @@ RPC 的 handler 不要再信请求体里的 uid：对登录者本人办事的方
 盯着玩家网关可达的方法。
 
 **服务身份（`service_identity:`）**：callers 认的调用方服务名是调用方自己写在 TTHeader 里的，可以冒充。每个 Pod 挂一个集群为它
-自己的 ServiceAccount 签发的投射令牌（受众 `sportsbook-rpc`，默认在 `/var/run/secrets/sportsbook/rpc-token`，旁边是读集群公钥用的
+自己的 ServiceAccount 签发的投射令牌（受众为 `service_identity.audience`，位于 `<service_identity.dir>/rpc-token`，旁边是读集群公钥用的
 `api-token` 和 `ca.crt`），客户端每次调用附上它（只到下一跳），服务端用集群的 OIDC 公钥本地核对签名、签发方、受众、过期、允许的
 namespace，以及 ServiceAccount 名字等于调用方服务名；核对通过后 callers 按核对出的名字判断。`service_identity.mode`：off（默认）/
 log / enforce（拒绝，1007）；没写时取环境变量 `SERVICE_IDENTITY`、`SERVICE_IDENTITY_NAMESPACES`。指标 `rpc_service_identity_total`。接管模式下，本机实例附上 devkit 放在

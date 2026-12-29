@@ -384,6 +384,10 @@ func ClientOptions(cfg Config) ([]client.Option, error) {
 	if err := cfg.RPCClient.validate(); err != nil {
 		return nil, err
 	}
+	sid, _ := takeoverIdentity(cfg, takeover())
+	if err := sid.validate(); err != nil {
+		return nil, err
+	}
 	opts := append([]client.Option{
 		client.WithTransportProtocol(transport.TTHeader),
 		client.WithMetaHandler(transmeta.ClientTTHeaderHandler),
