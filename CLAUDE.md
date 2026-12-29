@@ -415,6 +415,15 @@ same way.
   rerun would commit without what the outer one had written. The subtest in
   `TestAgainstMySQL` first proves that its two transactions do deadlock
   under plain `db.Transaction`.
+- `mysqlx/replica.go`: optional `mysql.read_addr` opens a separate pool for
+  `Runtime.ReadDB`; every connection sets `transaction_read_only`. Without it
+  `ReadDB` is `DB`. A configured replica never falls back to the primary.
+  `closeMySQL` closes both pools once.
+- `redisx/statbuffer.go`, `kitexx/statbuffer.go`: statistics only, never
+  financial ledgers. Lua moves increments into a pending batch; MySQL records
+  the batch id and writes counters in one transaction; only then is the pending
+  batch deleted. The final flush runs at the beginning of `StageInfra`.
+  `mysqlx` and `redisx` do not import each other.
 - `redisx`: the `mysqlx` shape for Redis / Valkey (`Config` with enabled /
   source / role, `Target`, `Open` with `redisotel` tracing, `New` for programs
   that are not services). `source platform` reuses `mysqlx.ResolveKind` with

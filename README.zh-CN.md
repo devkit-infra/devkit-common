@@ -218,6 +218,21 @@ mysql:
   在别的事务里面调用时只跑一次，因为死锁连外层事务一起回滚了。
 - `rt` 属于框架：服务从里面取，不往里加。
 
+### 只读从库：`rt.ReadDB`
+
+报表、大列表和允许复制延迟的导出使用 `rt.ReadDB`。写入、事务以及必须读取最新数据的查询使用 `rt.DB`。
+
+```yaml
+mysql:
+  enabled: true
+  read_addr: "${MYSQL_READ_ADDR:-}"
+  read_max_open: 20
+  read_max_idle: 5
+  read_conn_max_lifetime: 30m
+```
+
+`read_addr` 适用于所有 `mysql.source`。从库使用主库解析出的数据库、账号和连接参数，并拥有独立的连接池，池大小不受主库连接池配置影响。`read_addr` 为空时，`rt.ReadDB` 与 `rt.DB` 是同一个句柄。设置后，从库的每个连接都是只读的（`transaction_read_only`），通过 `rt.ReadDB` 写入会返回错误。启动时从库不可用，服务不会启动；运行中从库故障时，查询返回错误，不会转到主库。停机时关闭两个连接池；共用同一个句柄时只关闭一次。如需更强的保障，可为从库配置只有读权限的账号。
+
 ### 表结构在模型里：`rt.AutoMigrate`
 
 **表结构写在项目 `lib/model/mysql` 里，一张表一个 Go 结构体；拥有这张表的服务在启动时把表补到和结构体一致。**
@@ -378,6 +393,56 @@ Go 程序使用 `mysqlx.Migrate(ctx, target, mysqlx.MigrationOptions{Dir: "migra
 **跨副本的锁。** `redisx.WithLock(ctx, rt.Redis, "settle:"+matchID, 30*time.Second, func(ctx context.Context) error {...})` 在服务所有副本范围内持锁执行函数（key `lock:<服务>:<名字>`）：结算一场比赛、改一个会员的余额、同步一个厂商。第二个调用方立刻得到 `redisx.ErrLocked`，或 `redisx.Wait(2*time.Second)` 等一会再放弃。函数运行期间锁在后台自动续期，所以 TTL 是"进程死掉多久后别人能接手"，不是工作时限；中途锁丢了（Redis 不可用、key 被删）函数的 ctx 被取消，WithLock 返回 `redisx.ErrLockLost`。handler 里的 `sync.Mutex` 只锁本副本，所以 `devkit lint` 的 `mutex` 规则在 handler、repo 里拦它，自己写 `SetNX` 也拦（规则 `lock`）。指标 `locks_total{name,result}`、`lock_wait_seconds`。
 
 **读穿缓存。** `members := redisx.NewCache[repo.Member](rt.Redis, "member", 5*time.Minute).Negative(repo.ErrMemberNotFound, 30*time.Second)`，然后 `m, err := members.Get(ctx, id, func(ctx) (repo.Member, error) { return r.load(ctx, id) })`：有缓存给缓存（key `cache:<服务>:member:<id>`，JSON），没有就跑 loader——同一个 key 同一进程同时只跑一次，热 key 不会打穿数据库——结果按 TTL ±10% 存起来。`Negative` 把"查无此物"也记一小段时间。写方在事务**提交之后**调 `members.Del(ctx, id)`（提交前删，并发的读会把旧值填回去）。Redis 不可用时 Get 就是直接调 loader，每分钟告警一条：缓存是优化，不是真相来源；`rt.Redis` 为 nil（没开 redis）同理。类型结构变了就换个缓存名。指标 `cache_requests_total{name,result}`（hit、miss、negative、error）。
+
+### 统计缓冲：`redisx.StatBuffer`
+
+`rt.NewStatBuffer` 使用 `HINCRBY` 在 Redis 中聚合计数，再批量写入 MySQL 主库。在 `app.Setup` 中创建一次即可；它会立即启动，并在停机时刷盘。
+
+**StatBuffer 仅用于统计数据**（浏览量、点击量、曝光量）。不要用于资金账本、余额或其他需要直接数据库事务持久性的记录。
+
+```go
+// app/app.go：需要 mysql.enabled 和 redis.enabled
+views, err := rt.NewStatBuffer(kitexx.StatBufferOptions{
+    StatBufferOptions: redisx.StatBufferOptions{
+        Name:          "views",
+        FlushInterval: 5 * time.Second, // 默认 5s
+        Threshold:     1000,            // 默认 1000 次增量
+    },
+})
+if err != nil {
+    return nil, err
+}
+
+// handler 或 repo
+err = views.Incr(ctx, "item:42")       // +1
+err = views.Add(ctx, "item:42", 3)     // +3；负数表示减少
+```
+
+- 每隔 `FlushInterval` 刷盘一次，累计 `Threshold` 次增量时，或当前缓冲区达到 `FieldThreshold` 个不同的键（默认 1000）时也会刷盘。`Flush(ctx)` 可手动刷盘。
+- 刷盘在提取批次前获取可续期的 Redis 租约，同一缓冲区的所有副本共享该租约。只有持有者能释放租约；持有者退出后租约会自动过期。其他副本持有租约时，后台刷盘跳过本次；`Flush(ctx)` 会等待租约，直到 `ctx` 结束，无法获取时返回错误。
+- `FlushTimeout` 限制一次后台刷盘的时间（默认 10s）。键数量达到 `FieldThreshold` 的批次失败后，重试超时时间翻倍，最多为 `FlushTimeout` 的八倍。后台刷盘失败后等待 `FlushInterval`（默认 5s）再重试；连续失败时等待时间翻倍，最多为一分钟，若 `FlushInterval` 更长则以它为准。刷盘成功后恢复原间隔。`Flush(ctx)` 和停机时的最终刷盘不等待此间隔。
+- 指标：`stat_buffer_flush_total{buffer,status}`（`success`、`error`、`skipped`）、`stat_buffer_flush_duration_seconds{buffer}` 和 `stat_buffer_batch_size{buffer}`（键数量）。`buffer` 是配置的 `Name`；超过 100 个不同名称后，其余名称记为 `other`。
+- Lua 脚本将增量原子地移入带有唯一 ID 的待处理批次，新的增量继续单独累积。
+- MySQL 在同一个事务中把批次 ID 记录到 `stat_buffer_batches`，并把增量累加到 `stat_counters`（`buffer_name`、`stat_key`、`value`、`updated_at`）。事务提交后才删除 Redis 中的待处理批次。失败或崩溃后会重试同一批次，且只应用一次。
+- 停机时，缓冲区在服务自身的清理钩子之后、Redis 和 MySQL 关闭之前刷盘。`Close` 根据 `FlushTimeout` 确定等待时间；运行时会把它的停机时间预算传给缓冲区。其中一半时间留给最终刷盘：仍在运行的后台刷盘会被取消，最终刷盘重试其待处理批次，必要时等待其他副本。如果刷盘失败，数据保留在 Redis 中。`Stop()` 会取消正在进行的后台刷盘，并将增量保留在 Redis 中。
+- `buffer_name` 为 `<服务名>:<名称>`，可用 `b.Name()` 获取。键为 1 到 255 个字符，区分大小写。使用动态租户时，请在键中包含租户。
+- local 和 dev 在创建缓冲区时自动创建这两张表。uat 和 prod 需要先用 `--migrate` 执行 `kitexx.StatBatchesDDL` 和 `kitexx.StatCountersDDL`。新表为清理建立 `(buffer_name, created_at)` 索引。已有表仍可使用；如需为使用旧索引的表添加此索引，执行 `ALTER TABLE stat_buffer_batches DROP INDEX idx_stat_buffer_batches_created, ADD INDEX idx_stat_buffer_batches_buffer_created (buffer_name, created_at);`
+- `--verify` 和接管模式不会启动后台刷盘。接管模式下记录的增量保留在 Redis 中，由已部署的服务刷盘。
+- `stat_buffer_batches` 每个批次保留一行。运行时以每批 500 行删除超过 `kitexx.StatBufferOptions.BatchRetention`（默认 30 天）的记录，缓冲区启动一分钟到一分半钟后开始，之后每小时执行一次。`BatchRetention` 为负数时关闭此清理。删除前会检查 Redis，保留仍处于待处理状态的批次；3 秒内无法读取 Redis 时不删除任何记录。数据库账号需要 `stat_buffer_batches` 的 `DELETE` 权限。
+- 要让缓冲中的增量在 Redis 故障后仍然保留，Redis 需要开启持久化，并且不能淘汰这些键。
+
+要写入自己的 InnoDB 表，设置 `Write`。它与记录批次 ID 在同一个事务中执行，只能使用 `tx`：
+
+```go
+Write: func(ctx context.Context, tx *gorm.DB, batch redisx.StatBatch) error {
+    for key, delta := range batch.Values {
+        if err := tx.Exec("UPDATE items SET views = views + ? WHERE id = ?", delta, key).Error; err != nil {
+            return err
+        }
+    }
+    return nil
+},
+```
 
 ### 用 `kafkax` 发事件和消费事件
 

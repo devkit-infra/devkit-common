@@ -2,6 +2,7 @@ package kitexx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -44,6 +45,11 @@ type Runtime struct {
 	// the request's context (db.WithContext(ctx)) so they are spans of its
 	// trace and records of its log.
 	DB *gorm.DB
+	// ReadDB is the read-only MySQL replica (mysql.read_addr), for reports,
+	// large lists and exports; it may lag behind DB. Without a replica it is
+	// the same handle as DB. A failing replica returns errors and never falls
+	// back to the primary. nil when mysql.enabled is false.
+	ReadDB *gorm.DB
 	// Redis is the Redis / Valkey client, nil when redis.enabled is false.
 	// Commands take the request's context for the same reason.
 	Redis *redis.Client
@@ -569,8 +575,23 @@ func (rt *Runtime) openMySQL() error {
 		return err
 	}
 	rt.DB = db
+	rt.ReadDB = db
+	OnShutdownStage(StageInfra, "mysql close", func() error { return closeMySQL(db, rt.ReadDB) })
 	if sqlDB, err := db.DB(); err == nil {
 		metricsx.RegisterDBStats(sqlDB, target.DB)
+	}
+	if addr := strings.TrimSpace(cfg.MySQL.ReadAddr); addr != "" {
+		rc := cfg.MySQL
+		rc.ReadAddr = rewriteAddr(addr)
+		read, err := mysqlx.OpenRead(ctx, target, rc)
+		if err != nil {
+			return err
+		}
+		rt.ReadDB = read
+		if sqlDB, err := read.DB(); err == nil {
+			metricsx.RegisterDBStats(sqlDB, target.DB+"_read")
+		}
+		zlog.Info("mysql read replica connected", zlog.Str("addr", rc.ReadAddr), zlog.Str("db", target.DB))
 	}
 	fields := []zlog.Field{zlog.Str("addr", target.Addr), zlog.Str("db", target.DB), zlog.Str("user", target.User),
 		zlog.Str("source", cfg.MySQL.SourceName()), zlog.Str("role", cfg.MySQL.RoleName()), zlog.Str("rule", res.rule)}
@@ -581,8 +602,23 @@ func (rt *Runtime) openMySQL() error {
 		fields = append(fields, zlog.Str("fallback_reason", res.reason))
 	}
 	zlog.Info("mysql connected", fields...)
-	OnShutdownStage(StageInfra, "mysql close", func() error { return mysqlx.Close(db) })
 	return nil
+}
+
+// closeMySQL closes the replica and the primary, once when they are the same
+// pool. Both are closed even when the first one fails.
+func closeMySQL(primary, read *gorm.DB) error {
+	if read == nil || read == primary {
+		return mysqlx.Close(primary)
+	}
+	if primary != nil {
+		p, perr := primary.DB()
+		r, rerr := read.DB()
+		if perr == nil && rerr == nil && p == r {
+			return mysqlx.Close(primary)
+		}
+	}
+	return errors.Join(mysqlx.Close(read), mysqlx.Close(primary))
 }
 
 // infraDoc is the part of infra.yaml (in Nacos) the framework reads: the

@@ -196,6 +196,7 @@ func New(t testing.TB, service string, opts ...Option) *Runtime {
 	// MySQL
 	if o.mysql || o.migrations != "" {
 		rt.DB = openMySQL(t, service, o.migrations, o.fresh)
+		rt.ReadDB = rt.DB
 		rt.Config.MySQL.Enabled = true
 		on := true
 		rt.Config.MySQL.AutoMigrate = &on

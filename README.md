@@ -365,6 +365,30 @@ mysql:
   deadlock ended the outer one too.
 - `rt` belongs to the framework: a service takes from it, never adds to it.
 
+### Read replica: `rt.ReadDB`
+
+Use `rt.ReadDB` for reports, large lists and exports that tolerate replication
+lag. Writes, transactions and reads that must see the latest data use `rt.DB`.
+
+```yaml
+mysql:
+  enabled: true
+  read_addr: "${MYSQL_READ_ADDR:-}"
+  read_max_open: 20
+  read_max_idle: 5
+  read_conn_max_lifetime: 30m
+```
+
+`read_addr` works with every `mysql.source`. The replica uses the database,
+account and parameters resolved for the primary, in a separate pool whose size
+does not depend on the primary pool. When `read_addr` is empty, `rt.ReadDB` is
+the same handle as `rt.DB`. When it is set, every replica connection is
+read-only (`transaction_read_only`), and writes through `rt.ReadDB` return an
+error. If the replica is unavailable at start-up, the service does not start;
+if it fails later, queries return an error and are not sent to the primary.
+Both pools close on shutdown, and a shared handle closes once. For a stronger
+guarantee, give the replica an account that only has read privileges.
+
 ### Schema from the models: `rt.AutoMigrate`
 
 **The table structure lives in the project's `lib/model/mysql`, one Go struct
@@ -589,6 +613,98 @@ record, when:
 **A lock across replicas.** `redisx.WithLock(ctx, rt.Redis, "settle:"+matchID, 30*time.Second, func(ctx context.Context) error {...})` runs the function while holding the lock named in every replica of the service (key `lock:<service>:<name>`): settling one match, one member's balance change, one provider sync. A second caller gets `redisx.ErrLocked` at once, or after `redisx.Wait(2*time.Second)` of retrying. The lock is extended in the background while the function runs, so the TTL is how long a dead process keeps others out, not a limit on the work; if the lock is lost meanwhile (Redis gone, key deleted) the function's ctx is cancelled and WithLock returns `redisx.ErrLockLost`. A `sync.Mutex` in a handler locks one replica only, which is why `devkit lint` (rule `mutex`) flags it in handler and repo code, and why a hand-rolled `SetNX` is flagged too (rule `lock`). Metrics `locks_total{name,result}`, `lock_wait_seconds`.
 
 **A read-through cache.** `members := redisx.NewCache[repo.Member](rt.Redis, "member", 5*time.Minute).Negative(repo.ErrMemberNotFound, 30*time.Second)`, then `m, err := members.Get(ctx, id, func(ctx) (repo.Member, error) { return r.load(ctx, id) })`: the cached copy (key `cache:<service>:member:<id>`, JSON) or the loader, run once per key per process at a time so a hot key does not stampede the database, stored for the TTL ± 10%. `Negative` remembers a not-found for a short while. Writes call `members.Del(ctx, id)` after their transaction commits (deleting before it lets a concurrent read put the old value back). Redis being down turns Get into a plain loader call, warned once a minute: a cache is an optimisation, never the source of truth. With `rt.Redis` nil (redis off) the same. A type that changes shape gets a new cache name. Metric `cache_requests_total{name,result}` (hit, miss, negative, error).
+
+### Statistics buffer: `redisx.StatBuffer`
+
+`rt.NewStatBuffer` aggregates counters in Redis with `HINCRBY` and writes them
+to the primary MySQL database in batches. Create it once in `app.Setup`; it
+starts immediately and flushes on shutdown.
+
+**StatBuffer is for statistics only** (views, clicks, impressions). Do not use
+it for financial ledgers, balances or other records that require the durability
+of a direct database transaction.
+
+```go
+// app/app.go: mysql.enabled and redis.enabled
+views, err := rt.NewStatBuffer(kitexx.StatBufferOptions{
+    StatBufferOptions: redisx.StatBufferOptions{
+        Name:          "views",
+        FlushInterval: 5 * time.Second, // default 5s
+        Threshold:     1000,            // default 1000 increments
+    },
+})
+if err != nil {
+    return nil, err
+}
+
+// handler or repo
+err = views.Incr(ctx, "item:42")       // +1
+err = views.Add(ctx, "item:42", 3)     // +3; negative values subtract
+```
+
+- A flush runs every `FlushInterval`, when `Threshold` increments have been
+  recorded, and when the active buffer has `FieldThreshold` distinct keys
+  (default 1000). `Flush(ctx)` flushes manually.
+- Before extracting a batch, a flush takes a renewable Redis lease shared by all
+  replicas of the buffer. Only the holder releases it; if the holder dies, the
+  lease expires. A background flush skips when another replica holds the lease.
+  `Flush(ctx)` waits for the lease until `ctx` ends and returns an error if it
+  cannot acquire it.
+- `FlushTimeout` bounds a background flush (default 10s). When a batch with at
+  least `FieldThreshold` keys fails, retries double the timeout, up to eight
+  times `FlushTimeout`. After a failed background flush, the next attempt waits
+  `FlushInterval` (default 5s); consecutive failures double this wait, up to
+  one minute or `FlushInterval`, whichever is longer. A successful flush resets
+  the wait. `Flush(ctx)` and the final flush on shutdown run without this wait.
+- Metrics: `stat_buffer_flush_total{buffer,status}` (`success`, `error`,
+  `skipped`), `stat_buffer_flush_duration_seconds{buffer}` and
+  `stat_buffer_batch_size{buffer}` (number of keys). `buffer` is the configured
+  `Name`; after 100 distinct names, further names are recorded as `other`.
+- A Lua script atomically moves the increments into a pending batch with a
+  unique id. New increments continue to accumulate separately.
+- MySQL records the batch id in `stat_buffer_batches` and adds the increments
+  to `stat_counters` (`buffer_name`, `stat_key`, `value`, `updated_at`) in one
+  transaction. The pending batch is deleted from Redis only after that commit.
+  After a failure or a crash, the same batch is retried and applied once.
+- On shutdown the buffer flushes after service cleanup hooks and before Redis
+  and MySQL close. `Close` allows time based on `FlushTimeout`; the runtime
+  passes its shutdown budget to the buffer. Half of that time is reserved for
+  the final flush: a background flush still running is cancelled, and the final
+  flush retries its pending batch, waiting for another replica if necessary.
+  If that flush fails, the data remains in Redis. `Stop()` cancels an active
+  background flush and leaves the increments in Redis.
+- `buffer_name` is `<service>:<name>`; `b.Name()` returns it. Keys are 1 to 255
+  characters and case-sensitive. With dynamic tenants, include the tenant in
+  the key.
+- Local and dev create the two tables when the buffer is created. In uat and
+  prod, run `kitexx.StatBatchesDDL` and `kitexx.StatCountersDDL` with
+  `--migrate` first. New tables index `(buffer_name, created_at)` for cleanup.
+  Existing tables keep working; to add this index to a table created with the
+  earlier index, run `ALTER TABLE stat_buffer_batches DROP INDEX idx_stat_buffer_batches_created, ADD INDEX idx_stat_buffer_batches_buffer_created (buffer_name, created_at);`
+- `--verify` and takeover mode do not start background flushing. In takeover
+  mode, recorded increments remain in Redis for the deployed service.
+- `stat_buffer_batches` keeps one row per batch. The runtime deletes rows older
+  than `kitexx.StatBufferOptions.BatchRetention` (default 30 days) in chunks of
+  500, starting one to one and a half minutes after the buffer starts and then hourly. A negative
+  `BatchRetention` disables this cleanup. Before deleting, cleanup checks Redis
+  and keeps any batch that is still pending; if Redis cannot be read within
+  3 seconds, it deletes nothing. The database account needs `DELETE` on `stat_buffer_batches`.
+- Redis must persist its data and must not evict these keys for the buffered
+  increments to survive a Redis failure.
+
+To write into your own InnoDB tables, set `Write`. It runs in the same
+transaction that records the batch id and must use only `tx`:
+
+```go
+Write: func(ctx context.Context, tx *gorm.DB, batch redisx.StatBatch) error {
+    for key, delta := range batch.Values {
+        if err := tx.Exec("UPDATE items SET views = views + ? WHERE id = ?", delta, key).Error; err != nil {
+            return err
+        }
+    }
+    return nil
+},
+```
 
 ### Events with `kafkax`
 

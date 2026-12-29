@@ -75,6 +75,15 @@ type Config struct {
 	MaxOpen         int             `yaml:"max_open"`
 	MaxIdle         int             `yaml:"max_idle"`
 	ConnMaxLifetime config.Duration `yaml:"conn_max_lifetime"`
+	// ReadAddr is the optional read replica, "host:port", for every source.
+	// Empty: Runtime.ReadDB is Runtime.DB. The replica uses the database,
+	// account and parameters resolved for the primary.
+	ReadAddr string `yaml:"read_addr"`
+	// ReadMaxOpen, ReadMaxIdle and ReadConnMaxLifetime size the replica's own
+	// pool. Defaults 20, 5 and 30m, independent of the primary pool.
+	ReadMaxOpen         int             `yaml:"read_max_open"`
+	ReadMaxIdle         int             `yaml:"read_max_idle"`
+	ReadConnMaxLifetime config.Duration `yaml:"read_conn_max_lifetime"`
 	// SlowQuery is the latency from which a query is logged at warn
 	// ("mysql slow query"). Default 200ms.
 	SlowQuery config.Duration `yaml:"slow_query"`
@@ -198,6 +207,9 @@ func ServiceDatabase(tenant, domain string) (string, error) {
 func (c Config) Validate() error {
 	if !c.Enabled {
 		return nil
+	}
+	if err := c.validateRead(); err != nil {
+		return err
 	}
 	switch c.SourceName() {
 	case SourceService:
