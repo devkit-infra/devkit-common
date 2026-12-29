@@ -4,10 +4,14 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/bytedance/gopkg/cloud/metainfo"
+	"github.com/cloudwego/kitex/pkg/endpoint"
+	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
+	"github.com/cloudwego/kitex/server"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/devkit-infra/devkit-common/authx"
@@ -205,5 +209,56 @@ func TestIdentityCheckComparesTheTenant(t *testing.T) {
 	}
 	if called != 2 {
 		t.Fatalf("the handler ran for a login of another tenant: %d calls", called)
+	}
+}
+
+// Through real Kitex, client and server over the TTHeader: the tenant of the
+// caller's context arrives as the tenant of the handler's, and a call that
+// names none is answered with 1001 without reaching the handler.
+func TestTenantThroughRealKitex(t *testing.T) {
+	zlogtest.Discard(t)
+	check, err := TenantCheck(TenantConfig{Mode: TenantPerRequest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(chan string, 4)
+	const svc = "answer-tenant"
+	addr := startAnswer(t, svc,
+		server.WithMiddleware(LoggingMiddleware()),
+		server.WithMiddleware(check),
+		server.WithMiddleware(func(next endpoint.Endpoint) endpoint.Endpoint {
+			return func(ctx context.Context, req, resp any) error {
+				seen <- tenantx.ID(ctx)
+				return next(ctx, req, resp)
+			}
+		}))
+	cli := answerClient(t, addr, svc, "ser-api")
+	call := func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, err := cli.GenericCall(ctx, "Answer", `{"what":"ok"}`)
+		return err
+	}
+
+	ctx, _ := tenantx.With(context.Background(), "tenant_a")
+	if err := call(ctx); err != nil {
+		t.Fatalf("a call of tenant_a: %v", err)
+	}
+	select {
+	case got := <-seen:
+		if got != "tenant_a" {
+			t.Fatalf("the handler's context names %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the call did not reach the handler")
+	}
+
+	if b, ok := kerrors.FromBizStatusError(call(context.Background())); !ok || b.BizStatusCode() != CodeBadParam {
+		t.Fatalf("a call without a tenant: %v", b)
+	}
+	select {
+	case got := <-seen:
+		t.Fatalf("a call without a tenant reached the handler (as %q)", got)
+	default:
 	}
 }
