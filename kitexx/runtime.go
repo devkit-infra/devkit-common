@@ -400,6 +400,9 @@ func (rt *Runtime) openDelay() {
 		return
 	}
 	s := delayx.New(rt.DB, cfg.Delay, cfg.Service.Name)
+	if cfg.Tenant.PerRequest() {
+		s.SetTenantPerRequest() // a task is the tenant's of the request that scheduled it
+	}
 	rt.Delay = s
 	rt.OnStart("delayed tasks", func() error {
 		if inTakeover(cfg) {
@@ -436,6 +439,9 @@ func (rt *Runtime) openKafka() error {
 		return err
 	}
 	rt.Kafka = cli
+	if cfg.Tenant.PerRequest() {
+		cli.SetTenantPerRequest() // an event is the tenant's of the request that published it
+	}
 	if rt.Redis != nil && cfg.Kafka.Dedupe.EnabledOrDefault() {
 		cli.SetDedupe(rt.Redis)
 	} else if rt.Redis == nil {

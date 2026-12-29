@@ -48,6 +48,7 @@ import (
 
 	"github.com/devkit-infra/devkit-common/config"
 	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/tenantx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
 
@@ -109,8 +110,13 @@ var ErrClaimLost = errors.New("delayx: task claim lost")
 
 // Task is one row of delayed_task.
 type Task struct {
-	ID        int64      `gorm:"column:id;primaryKey;autoIncrement"`
-	Kind      string     `gorm:"column:kind"`
+	ID   int64  `gorm:"column:id;primaryKey;autoIncrement"`
+	Kind string `gorm:"column:kind"`
+	// Tenant is the tenant of the request that scheduled the task, with
+	// tenant.mode request: the handler runs as that tenant, and Cancel and
+	// Abort reach that tenant's tasks only. The column is neither written
+	// nor needed otherwise (TenantColumn).
+	Tenant    string     `gorm:"column:tenant_id"`
 	Key       string     `gorm:"column:task_key"`
 	RunAt     time.Time  `gorm:"column:run_at"`
 	Payload   []byte     `gorm:"column:payload"`
@@ -129,6 +135,7 @@ func (Task) TableName() string { return "delayed_task" }
 const DDL = `CREATE TABLE IF NOT EXISTS delayed_task (
   id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   kind        VARCHAR(64)  NOT NULL COMMENT 'handler 名，如 order.cancel-unpaid',
+  tenant_id   VARCHAR(63)  NOT NULL DEFAULT '' COMMENT '任务所属租户（tenant.mode request）；一个租户一套部署时为空',
   task_key    VARCHAR(128) NOT NULL DEFAULT '' COMMENT '业务键，如订单号；kind+key 可取消',
   run_at      DATETIME(3)  NOT NULL COMMENT '到点时间，UTC',
   payload     JSON         NOT NULL,
@@ -141,6 +148,17 @@ const DDL = `CREATE TABLE IF NOT EXISTS delayed_task (
   KEY idx_delayed_task_due (status, run_at),
   KEY idx_delayed_task_key (kind, task_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`
+
+// TenantColumn adds the tenant column to a delayed_task table made before
+// it. Only tenant.mode request needs it. EnsureFrameworkTables adds it where
+// auto migrate is on and names it where it is not.
+const TenantColumn = `ALTER TABLE delayed_task
+  ADD COLUMN tenant_id VARCHAR(63) NOT NULL DEFAULT '' COMMENT '任务所属租户（tenant.mode request）；一个租户一套部署时为空' AFTER kind`
+
+// ErrNoTenant: every request names its tenant (tenant.mode request) and
+// this one names none: a task that would be nobody's is not scheduled, and
+// one that is found is not run.
+var ErrNoTenant = errors.New("delayx: no tenant: with tenant.mode request a task belongs to the tenant of the request (tenantx.With)")
 
 // Handler runs one task; payload is what Schedule stored. Return nil when
 // done (also when there was nothing left to do), an error to retry later.
@@ -180,12 +198,14 @@ type Scheduler struct {
 	db      *gorm.DB
 	cfg     Config
 	service string
-	mu      sync.RWMutex
-	specs   map[string]spec
-	nudge   chan struct{}
-	stop    context.CancelFunc
-	wg      sync.WaitGroup
-	longSem chan struct{}
+	// perRequest: every request names its tenant (tenant.mode request).
+	perRequest bool
+	mu         sync.RWMutex
+	specs      map[string]spec
+	nudge      chan struct{}
+	stop       context.CancelFunc
+	wg         sync.WaitGroup
+	longSem    chan struct{}
 
 	// running holds the cancel of every task this process is running, so
 	// Abort takes effect at once here (other replicas notice at their next
@@ -208,6 +228,14 @@ func New(db *gorm.DB, cfg Config, service string) *Scheduler {
 		running: map[int64]context.CancelCauseFunc{},
 	}
 }
+
+// SetTenantPerRequest switches the scheduler to tenant.mode request; the
+// runtime calls it before anything is scheduled. A task is then the tenant's
+// of the request that scheduled it: Schedule refuses a ctx without a tenant
+// (ErrNoTenant), the handler's ctx is the task's tenant's (tenantx.ID), and
+// Cancel and Abort, which name tasks by kind and key, reach the tasks of the
+// ctx's tenant only: two tenants number their orders independently.
+func (s *Scheduler) SetTenantPerRequest() { s.perRequest = true }
 
 // Handle registers the function of a kind, with its options (Long,
 // Timeout). Register every kind the service schedules, in app.Setup. The
@@ -241,7 +269,17 @@ func (s *Scheduler) Schedule(ctx context.Context, tx *gorm.DB, kind, key string,
 		return 0, fmt.Errorf("delayx: encode payload of %s: %w", kind, err)
 	}
 	t := &Task{Kind: kind, Key: key, RunAt: runAt.UTC(), Payload: b, Status: StatusPending}
-	if err := tx.WithContext(ctx).Create(t).Error; err != nil {
+	insert := tx.WithContext(ctx)
+	if s.perRequest {
+		if t.Tenant = tenantx.ID(ctx); t.Tenant == "" {
+			return 0, fmt.Errorf("delayx: schedule %s: %w", kind, ErrNoTenant)
+		}
+	} else {
+		// One tenant, one deployment: the column is not written, so that a
+		// table from before it needs no change.
+		insert = insert.Omit("tenant_id")
+	}
+	if err := insert.Create(t).Error; err != nil {
 		return 0, fmt.Errorf("delayx: schedule %s: %w", kind, err)
 	}
 	zlog.Ctx(ctx).Info("task scheduled", zlog.Str("kind", kind), zlog.Str("key", key), zlog.Int("task_id", t.ID), zlog.Str("run_at", runAt.UTC().Format(time.RFC3339)))
@@ -258,7 +296,11 @@ func (s *Scheduler) Cancel(ctx context.Context, tx *gorm.DB, kind, key string) (
 	if tx == nil {
 		tx = s.db
 	}
-	res := tx.WithContext(ctx).Model(&Task{}).Where("kind = ? AND task_key = ? AND status = ?", kind, key, StatusPending).
+	q, err := s.named(ctx, tx, kind, key)
+	if err != nil {
+		return 0, err
+	}
+	res := q.Where("status = ?", StatusPending).
 		Updates(map[string]any{"status": StatusCancel, "updated_at": time.Now()})
 	if res.Error != nil {
 		return 0, res.Error
@@ -283,8 +325,11 @@ func (s *Scheduler) Abort(ctx context.Context, tx *gorm.DB, kind, key string) (i
 		tx = s.db
 	}
 	var ids []int64
-	if err := tx.WithContext(ctx).Model(&Task{}).Where("kind = ? AND task_key = ? AND status IN ?", kind, key, []string{StatusPending, StatusRunning}).
-		Pluck("id", &ids).Error; err != nil {
+	q, err := s.named(ctx, tx, kind, key)
+	if err != nil {
+		return 0, err
+	}
+	if err := q.Where("status IN ?", []string{StatusPending, StatusRunning}).Pluck("id", &ids).Error; err != nil {
 		return 0, err
 	}
 	if len(ids) == 0 {
@@ -309,6 +354,20 @@ func (s *Scheduler) Abort(ctx context.Context, tx *gorm.DB, kind, key string) (i
 	}
 	zlog.Ctx(ctx).Info("task aborted", zlog.Str("kind", kind), zlog.Str("key", key), zlog.Int("count", res.RowsAffected))
 	return res.RowsAffected, nil
+}
+
+// named is the query for the tasks of kind and key: with tenant.mode request
+// those of ctx's tenant, since two tenants use the same keys.
+func (s *Scheduler) named(ctx context.Context, tx *gorm.DB, kind, key string) (*gorm.DB, error) {
+	q := tx.WithContext(ctx).Model(&Task{}).Where("kind = ? AND task_key = ?", kind, key)
+	if !s.perRequest {
+		return q, nil
+	}
+	tenant := tenantx.ID(ctx)
+	if tenant == "" {
+		return nil, fmt.Errorf("delayx: %s %s: %w", kind, key, ErrNoTenant)
+	}
+	return q.Where("tenant_id = ?", tenant), nil
 }
 
 func inCallerTx(tx *gorm.DB) bool {
@@ -618,11 +677,23 @@ func (s *Scheduler) run(ctx context.Context, t *Task) {
 	if timeout <= 0 {
 		timeout = s.cfg.timeout()
 	}
-	rctx, cancel := context.WithCancelCause(ctx)
+	handler, hctx := sp.h, ctx
+	if s.perRequest {
+		// The handler runs as the task's tenant. A task that names none (from
+		// before the mode, or written by hand) is nobody's: it fails, with the
+		// reason, instead of running for everybody.
+		if tctx, terr := tenantx.With(ctx, t.Tenant); terr != nil {
+			handler = func(context.Context, *Task) error { return ErrNoTenant }
+		} else {
+			hctx = zlog.CtxWith(tctx, zlog.Str("tenant", t.Tenant))
+			logger = logger.With(zlog.Str("tenant", t.Tenant))
+		}
+	}
+	rctx, cancel := context.WithCancelCause(hctx)
 	rctx, tcancel := context.WithTimeout(rctx, timeout)
 	s.track(t.ID, cancel)
 	stopBeat := s.heartbeat(rctx, t, &heldMu, &heldAt, cancel)
-	err := safely(rctx, sp.h, t)
+	err := safely(rctx, handler, t)
 	cause := context.Cause(rctx) // before our own cancels overwrite it
 	stopBeat()
 	tcancel()
