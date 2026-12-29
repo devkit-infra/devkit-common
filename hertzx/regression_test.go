@@ -190,7 +190,7 @@ func TestParameterizedRoutesEnforcePermissionRateLimitBodyAndPublic(t *testing.T
 	srv := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
 	defer rdb.Close()
-	ver, err := authx.NewVerifier(authx.Config{Enabled: true, Secret: "0123456789abcdef0123456789abcdef", Realm: authx.RealmMember}, rdb)
+	ver, err := authx.NewVerifier(authx.Config{Enabled: true, Issuer: "shop", Secret: "0123456789abcdef0123456789abcdef", Realm: authx.RealmMember}, rdb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestRequireLoginAnswers503OnSessionStoreOutage(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr(), MaxRetries: -1})
 	defer rdb.Close()
 
-	cfg := authx.Config{Enabled: true, Secret: "0123456789abcdef0123456789abcdef", Realm: authx.RealmMember}
+	cfg := authx.Config{Enabled: true, Issuer: "shop", Secret: "0123456789abcdef0123456789abcdef", Realm: authx.RealmMember}
 	iss, _ := authx.NewIssuer(cfg, rdb)
 	ver, _ := authx.NewVerifier(cfg, rdb)
 

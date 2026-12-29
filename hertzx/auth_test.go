@@ -34,7 +34,7 @@ func TestRequireLogin(t *testing.T) {
 	srv := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
 	defer rdb.Close()
-	cfg := authx.Config{Enabled: true, Secret: "0123456789abcdef0123456789abcdef", Realm: authx.RealmMember, AccessTTL: config.Duration(time.Hour)}
+	cfg := authx.Config{Enabled: true, Issuer: "shop", Secret: "0123456789abcdef0123456789abcdef", Realm: authx.RealmMember, AccessTTL: config.Duration(time.Hour)}
 	iss, _ := authx.NewIssuer(cfg, rdb)
 	ver, _ := authx.NewVerifier(cfg, rdb)
 	h := server.New(server.WithDisablePrintRoute(true))

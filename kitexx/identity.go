@@ -175,7 +175,8 @@ type IdentityConfig struct {
 	// PublicKeys verify the tokens (base64 Ed25519, as auth.public_keys).
 	// Empty takes the environment variable AUTH_JWT_PUBLIC_KEY.
 	PublicKeys []string `yaml:"public_keys"`
-	// Issuer is the tokens' `iss`, default "sportsbook".
+	// Issuer is the tokens' `iss`, required when the check is on (log or
+	// enforce). Empty takes the environment variable AUTH_JWT_ISSUER.
 	Issuer string `yaml:"issuer"`
 	// RequireLogin: off (default), log or enforce, for calls from a gateway
 	// without a login or with a login of another realm. Needs Mode on: log
@@ -268,6 +269,20 @@ func (c IdentityConfig) gateways() (map[string]authx.Realm, error) {
 	return out, nil
 }
 
+func (c IdentityConfig) issuer() string {
+	if issuer := strings.TrimSpace(c.Issuer); issuer != "" {
+		return issuer
+	}
+	return strings.TrimSpace(os.Getenv("AUTH_JWT_ISSUER"))
+}
+
+func (c IdentityConfig) requireIssuer() error {
+	if c.issuer() == "" {
+		return fmt.Errorf("kitexx: identity.issuer is required (or AUTH_JWT_ISSUER); it must equal the authentication service's auth.issuer")
+	}
+	return nil
+}
+
 func validMode(m string) bool { return m == IdentityOff || m == IdentityLog || m == IdentityEnforce }
 
 // IdentityCheck is the middleware of `identity:`; a pass-through when off.
@@ -303,7 +318,10 @@ func IdentityCheck(cfg IdentityConfig) (endpoint.Middleware, error) {
 		}
 		anonymous[m] = true
 	}
-	checker, err := authx.NewTokenChecker(cfg.publicKeys(), cfg.Issuer)
+	if err := cfg.requireIssuer(); err != nil {
+		return nil, fmt.Errorf("kitexx: identity.mode %s: %w", mode, err)
+	}
+	checker, err := authx.NewTokenChecker(cfg.publicKeys(), cfg.issuer())
 	if err != nil {
 		return nil, fmt.Errorf("kitexx: identity.mode %s: %w", mode, err)
 	}
