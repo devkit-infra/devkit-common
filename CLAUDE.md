@@ -856,7 +856,12 @@ same way.
   `run` refuses `.` and `..` key segments for every operation. `sign.go` and
   `cdn.go`: `s3.cdn.lines` issues path-prefix HMAC URLs (HLS children inherit
   the token) or query URLs; the CDN edge or origin must verify them and strip
-  the path token before fetching from S3. `TestSeaweedFS` runs when
+  the path token before fetching from S3. The default mode is query; a
+  path line needs `WithDirectory`. `CDN.SignAll` skips a line that cannot sign
+  the object (a path line and an object at the root of the service) and
+  returns `ErrDirectoryRequired` for a path line that only lacks the
+  directory: skipping it sent every request of a caller that forgot the
+  option to the backup line, silently. `TestSeaweedFS` runs when
   `S3X_TEST_ENDPOINT` is set.
 - `kitexx/rpcclient.go`: the protections of `ClientOptions` (owner asked
   2026-10-07 why third-party calls had them and internal calls did not):

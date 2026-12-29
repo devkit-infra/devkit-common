@@ -636,7 +636,7 @@ s3:
     lines:
       - name: main
         base_url: https://cdn.example.com
-        mode: path                 # path（默认）或 query
+        mode: path                 # query（默认）或 path
         secret_env: CDN_SIGNING_SECRET
         weight: 3                  # 默认 1；0 表示停用
         regions: [cn]              # 留空：所有地域
@@ -648,9 +648,10 @@ s3:
 ```
 
 ```go
-u, err := rt.S3.SignedURL("video/42/master.m3u8", "cn", 10*time.Minute)
+dir := s3x.WithDirectory("video/42") // path 线路授权的目录；query 线路只签对象本身
+u, err := rt.S3.SignedURL("video/42/master.m3u8", "cn", 10*time.Minute, dir)
 // u.URL, u.Line
-all, err := rt.S3.SignedURLs("video/42/master.m3u8", "cn", 10*time.Minute) // 选中的线路，然后是备选线路
+all, err := rt.S3.SignedURLs("video/42/master.m3u8", "cn", 10*time.Minute, dir) // 选中的线路，然后是备选线路
 key, err := rt.S3.CDN().Verify(r.URL.RequestURI())                              // 源站校验：返回完整 key
 ```
 
@@ -659,15 +660,17 @@ key, err := rt.S3.CDN().Verify(r.URL.RequestURI())                              
 同一组线路必须指向同一个桶：URL 中包含服务前缀和 key。
 HMAC 签名不包含主机名和基础路径。提供相同内容的主线路和备用线路可以共用密钥；提供不同内容的线路必须使用不同的密钥。
 
-`CDN.Sign` 返回 `CDN.SignAll` 中第一个成功的 URL；某条线路无法签名时会尝试下一条可用线路。
+`CDN.Sign` 返回 `CDN.SignAll` 的第一个 URL。某条线路签不了这个对象时（path 线路遇到直接位于服务前缀下的对象），
+只要还有别的线路能签就跳过它。path 线路只是缺目录时不会跳过：调用返回 `s3x.ErrDirectoryRequired` 并指出是哪条线路，
+避免忘了传 `WithDirectory` 时所有请求悄悄落到备用线路上。
 
 明确指定了请求地域的线路优先于未指定地域的线路。服务在这些线路中按权重选择主线路。
 没有可用主线路时使用备用线路。服务端不探测 CDN 健康状态；`SignedURLs` 为客户端提供切换用的备选地址。
 
 路径签名 URL 的格式是
 `<base_url>/_signed/<expires>.<depth>.<hmac>/<prefix>/<directory>/<file>`。
-它授权对象所在的目录，因此相对路径的 HLS 子清单和分片会继承令牌。
-`s3x.WithDirectory("video/42")` 可以指定上级目录。路径签名不会授权整个服务前缀；
+它授权 `s3x.WithDirectory("video/42")` 指定的目录（path 线路必须传，且对象必须在该目录内），
+因此相对路径的 HLS 子清单和分片会继承令牌。路径签名不会授权整个服务前缀；
 直接位于服务前缀下的对象请使用 Query 签名。Query 签名的 URL 只授权一个对象。
 
 CDN 边缘或源站必须先校验签名再返回内容，边缘回源时要去掉 `/_signed/<token>`。

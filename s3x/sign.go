@@ -25,6 +25,12 @@ const (
 // outside the service's prefix.
 var ErrInvalidSignature = errors.New("s3x: invalid or expired signature")
 
+// ErrDirectoryRequired: a path line was asked for an object that lies in a
+// directory, and the request names none (WithDirectory). It is the caller's
+// omission, not a property of the object, so CDN.SignAll returns it instead of
+// moving on to the next line.
+var ErrDirectoryRequired = errors.New("s3x: path signing requires an explicit directory (pass WithDirectory); use query signing for single-object URLs")
+
 // SignRequest describes a CDN URL to sign. Keys and directories are full
 // object paths including the service prefix; Client.SignWith and
 // Client.SignedURL add the prefix themselves.
@@ -247,7 +253,14 @@ func (s *HMACSigner) Sign(req SignRequest) (string, error) {
 	}
 	dir := req.Directory
 	if dir == "" {
-		return "", fmt.Errorf("s3x: path signing requires an explicit directory (pass WithDirectory); use query signing for single-object URLs")
+		rel := req.Key
+		if s.prefix != "" {
+			rel = strings.TrimPrefix(rel, s.prefix+"/")
+		}
+		if !strings.Contains(rel, "/") {
+			return "", fmt.Errorf("s3x: path signing cannot authorize %q, an object at the root of the service; use query signing for it", req.Key)
+		}
+		return "", ErrDirectoryRequired
 	}
 	if err := checkSignedPath(dir); err != nil || !s.validScope(dir) {
 		return "", fmt.Errorf("s3x: path signing needs an explicit subdirectory of the service; use query signing for single-object URLs")

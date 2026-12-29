@@ -964,7 +964,7 @@ s3:
     lines:
       - name: main
         base_url: https://cdn.example.com
-        mode: path                 # path (default) or query
+        mode: path                 # query (default) or path
         secret_env: CDN_SIGNING_SECRET
         weight: 3                  # default 1; 0 disables the line
         regions: [cn]              # empty: every region
@@ -976,9 +976,10 @@ s3:
 ```
 
 ```go
-u, err := rt.S3.SignedURL("video/42/master.m3u8", "cn", 10*time.Minute)
+dir := s3x.WithDirectory("video/42") // what a path line authorizes; query lines sign the object
+u, err := rt.S3.SignedURL("video/42/master.m3u8", "cn", 10*time.Minute, dir)
 // u.URL, u.Line
-all, err := rt.S3.SignedURLs("video/42/master.m3u8", "cn", 10*time.Minute) // selected line, then alternatives
+all, err := rt.S3.SignedURLs("video/42/master.m3u8", "cn", 10*time.Minute, dir) // selected line, then alternatives
 key, err := rt.S3.CDN().Verify(r.URL.RequestURI())                              // at the origin: full key
 ```
 
@@ -991,8 +992,12 @@ The HMAC signature covers neither the host nor the base path. Primary and
 backup lines that serve the same content may share a secret; lines that serve
 different content must use different secrets.
 
-`CDN.Sign` returns the first successful URL of `CDN.SignAll`, trying the next
-eligible line when a line cannot sign the request.
+`CDN.Sign` returns the first URL of `CDN.SignAll`. A line that cannot sign the
+object (a path line for an object directly under the service prefix) is skipped
+when another line can. A path line that only lacks the directory is not
+skipped: the call fails with `s3x.ErrDirectoryRequired` and names the line, so
+that a forgotten `WithDirectory` does not send every request to the backup
+line.
 
 Lines that name the requested region are preferred over lines without regions.
 Among them the service chooses a primary line by weight. Backup lines are used
@@ -1001,9 +1006,9 @@ when no primary line is available. The server does not probe CDN health;
 
 A path-signed URL is
 `<base_url>/_signed/<expires>.<depth>.<hmac>/<prefix>/<directory>/<file>`.
-It authorizes the directory containing the object, so relative HLS playlists
-and segments inherit the token. `s3x.WithDirectory("video/42")` chooses an
-ancestor directory. Path signing refuses to authorize the whole service prefix;
+It authorizes the directory named with `s3x.WithDirectory("video/42")`, which
+a path line requires and which must contain the object, so relative HLS
+playlists and segments inherit the token. Path signing refuses to authorize the whole service prefix;
 use query signing for an object directly under it. A query-signed URL
 authorizes exactly one object.
 

@@ -213,9 +213,8 @@ func (c *CDN) ordered(region string) []Line {
 	return out
 }
 
-// Sign selects a line and signs the request. It returns the first successful
-// URL of SignAll, trying other eligible lines when the selected one cannot
-// sign the request.
+// Sign selects a line and signs the request. It returns the first URL of
+// SignAll.
 func (c *CDN) Sign(req SignRequest) (string, error) {
 	all, err := c.SignAll(req)
 	if err != nil {
@@ -225,8 +224,11 @@ func (c *CDN) Sign(req SignRequest) (string, error) {
 }
 
 // SignAll signs the selected line first, then alternatives: backup lines,
-// followed by other primary lines. Lines that cannot sign this request (for
-// example a path line for a root object) are skipped only if another line can.
+// followed by other primary lines. A line that cannot sign this object (a path
+// line for an object at the root of the service) is skipped if another line
+// can. A path line that only lacks the directory is not skipped: the error is
+// returned (ErrDirectoryRequired), because the request would otherwise be
+// answered by the next line, usually the backup, without anybody noticing.
 func (c *CDN) SignAll(req SignRequest) ([]SignedURL, error) {
 	lines := c.ordered(req.Region)
 	if len(lines) == 0 {
@@ -242,6 +244,9 @@ func (c *CDN) SignAll(req SignRequest) ([]SignedURL, error) {
 			r.Directory = ""
 		}
 		u, err := l.Signer.Sign(r)
+		if errors.Is(err, ErrDirectoryRequired) {
+			return nil, fmt.Errorf("CDN line %q: %w", l.Name, err)
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("CDN line %q: %w", l.Name, err))
 			continue
@@ -329,8 +334,10 @@ func (c *Client) SignWith(signer LineSigner, key string, ttl time.Duration, opts
 }
 
 // SignedURL returns a CDN URL for an object, selecting a configured line for
-// region. If the selected line cannot sign the object, another eligible line
-// is used.
+// region. With a path line among them, pass WithDirectory: leaving it out is
+// an error (ErrDirectoryRequired), not a reason to use another line. Only an
+// object at the root of the service, which no path line can sign, goes to
+// another eligible line.
 func (c *Client) SignedURL(key, region string, ttl time.Duration, opts ...SignOption) (*SignedURL, error) {
 	all, err := c.SignedURLs(key, region, ttl, opts...)
 	if err != nil {

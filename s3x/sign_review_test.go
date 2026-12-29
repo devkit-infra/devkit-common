@@ -114,3 +114,40 @@ func TestCDNSignFallsBackToAnotherLine(t *testing.T) {
 		t.Error("Sign succeeded although no line could sign")
 	}
 }
+
+// A caller that forgot WithDirectory used to get the next line's URL: with a
+// path line in front and a query line as backup, every request went to the
+// backup CDN and nothing said so.
+func TestCDNDoesNotSkipAPathLineThatLacksTheDirectory(t *testing.T) {
+	path, err := NewPathSigner(HMACConfig{BaseURL: "https://path.example.com", Secret: testSecret, Prefix: "svc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	query, err := NewQuerySigner(HMACConfig{BaseURL: "https://query.example.com", Secret: testSecret, Prefix: "svc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, lines := range map[string][]Line{
+		"path line selected":       {{Name: "main", Signer: path}, {Name: "backup", Signer: query, Backup: true}},
+		"path line as alternative": {{Name: "main", Signer: query}, {Name: "backup", Signer: path, Backup: true}},
+	} {
+		cdn, err := NewCDN(lines...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all, err := cdn.SignAll(SignRequest{Key: "svc/video/42/master.m3u8", TTL: time.Minute})
+		if !errors.Is(err, ErrDirectoryRequired) || !strings.Contains(fmt.Sprint(err), `CDN line "`) {
+			t.Errorf("%s, no directory: %+v %v, want ErrDirectoryRequired naming the line", name, all, err)
+		}
+		all, err = cdn.SignAll(SignRequest{Key: "svc/video/42/master.m3u8", Directory: "svc/video/42", TTL: time.Minute})
+		if err != nil || len(all) != 2 || all[0].Line != "main" || all[1].Line != "backup" {
+			t.Errorf("%s, with the directory: %+v %v", name, all, err)
+		}
+		// No path line can sign an object at the root of the service: that
+		// is the object's property, and the other line answers.
+		all, err = cdn.SignAll(SignRequest{Key: "svc/root.txt", TTL: time.Minute})
+		if err != nil || len(all) != 1 || !strings.HasPrefix(all[0].URL, "https://query.example.com/") {
+			t.Errorf("%s, root object: %+v %v", name, all, err)
+		}
+	}
+}
