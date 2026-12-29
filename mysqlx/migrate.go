@@ -364,7 +364,9 @@ type migrationState struct {
 	dirty                 bool
 	rows                  int
 	managed               bool
+	hasApplied            bool
 	external              []string
+	existingTables        []string
 	applied               map[int64]migrationAudit
 	last                  *migrationAudit
 }
@@ -393,6 +395,19 @@ func (s *migrationSession) state(ctx context.Context) (*migrationState, error) {
 	_ = rows.Close()
 	_, st.hasVersions = tables["schema_migrations"]
 	_, st.hasAudit = tables["schema_migrations_audit"]
+	externalSet := map[string]bool{
+		"schema_migrations":       true,
+		"schema_migrations_audit": true,
+	}
+	for _, name := range externalMigrationTables {
+		externalSet[strings.ToLower(name)] = true
+	}
+	for lower, actual := range tables {
+		if !externalSet[lower] {
+			st.existingTables = append(st.existingTables, actual)
+		}
+	}
+	sort.Strings(st.existingTables)
 
 	if st.hasVersions {
 		rows, err := s.conn.QueryContext(ctx, "SELECT version, dirty FROM "+s.versions)
@@ -438,6 +453,7 @@ func (s *migrationSession) state(ctx context.Context) (*migrationState, error) {
 			st.managed = true
 			switch a.status {
 			case "applied":
+				st.hasApplied = true
 				if a.version > 0 {
 					st.applied[a.version] = a
 				}
@@ -545,6 +561,10 @@ func (s *migrationSession) run(ctx context.Context) (MigrationResult, error) {
 	}
 	if len(st.external) > 0 {
 		return res, fmt.Errorf("%w: %s; confirm which migrations are already applied and run --migrate-baseline=<version>", ErrBaselineRequired, strings.Join(st.external, ", "))
+	}
+	if !st.managed && len(st.existingTables) > 0 {
+		return res, fmt.Errorf("%w: database %s already contains tables (%s) with no migration records; confirm which migrations are already applied and run --migrate-baseline=<version>",
+			ErrBaselineRequired, s.database, summarizeMigrationTables(st.existingTables))
 	}
 	if st.managed {
 		if want := latestApplied(st.applied); !st.hasVersions || st.current != want || st.rows > 1 {
@@ -726,16 +746,24 @@ func (s *migrationSession) addAudit(ctx context.Context, tx *sql.Tx, f Migration
 	return err
 }
 
+func summarizeMigrationTables(tables []string) string {
+	const limit = 5
+	if len(tables) <= limit {
+		return strings.Join(tables, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(tables[:limit], ", "), len(tables)-limit)
+}
+
 func (s *migrationSession) baseline(ctx context.Context, st *migrationState) (MigrationResult, error) {
 	v := *s.opts.Baseline
 	res := MigrationResult{Version: st.current}
-	if st.managed {
+	if st.hasApplied {
 		return res, errors.New("mysqlx: this database is already managed by the migration executor; a baseline is only for the first adoption")
 	}
-	if st.dirty {
+	if st.dirty && !st.managed {
 		return res, fmt.Errorf("%w at version %d; a dirty database cannot be baselined, repair it with the tool that recorded it", ErrMigrationDirty, st.current)
 	}
-	if st.rows > 0 && v != st.current {
+	if !st.managed && st.rows > 0 && v != st.current {
 		return res, fmt.Errorf("mysqlx: baseline %d does not match schema_migrations version %d", v, st.current)
 	}
 	if v > 0 {

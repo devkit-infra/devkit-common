@@ -19,7 +19,8 @@ type CDNConfig struct {
 type CDNLineConfig struct {
 	Name    string `yaml:"name"`
 	BaseURL string `yaml:"base_url"`
-	// Mode: "path" (default) or "query".
+	// Mode: "query" (default, authorizes a single object) or "path"
+	// (directory-scoped, requires WithDirectory).
 	Mode string `yaml:"mode"`
 	// Secret, or SecretEnv naming the environment variable that holds it.
 	// Lines serving different content must use different secrets.
@@ -69,12 +70,12 @@ func (l CDNLineConfig) signer(prefix string) (*HMACSigner, error) {
 	}
 	cfg := HMACConfig{BaseURL: l.BaseURL, Secret: secret, Prefix: prefix}
 	switch l.Mode {
-	case "", SignPath:
-		return NewPathSigner(cfg)
-	case SignQuery:
+	case "", SignQuery:
 		return NewQuerySigner(cfg)
+	case SignPath:
+		return NewPathSigner(cfg)
 	default:
-		return nil, fmt.Errorf("mode %q: path or query", l.Mode)
+		return nil, fmt.Errorf("mode %q: query or path", l.Mode)
 	}
 }
 

@@ -3,7 +3,9 @@ package hertzx
 import (
 	"context"
 	"errors"
+	"os"
 	"strconv"
+	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
 
@@ -20,11 +22,6 @@ type SlidingLimitKey func(ctx context.Context, c *app.RequestContext) ([]string,
 // ErrSlidingLimitUnauthenticated makes SlidingLimit answer 401.
 var ErrSlidingLimitUnauthenticated = errors.New("hertzx: sliding limit needs a logged-in user")
 
-// ErrSlidingLimitTenantMissing makes SlidingLimit answer 500: dynamic tenants
-// are on, but the request has no tenant, usually because the tenant
-// middleware is missing or runs later.
-var ErrSlidingLimitTenantMissing = errors.New("hertzx: sliding limit needs a tenant")
-
 const slidingLimitResultKey = "hertzx.sliding_limit_result"
 
 // SlidingLimitUser limits by tenant, realm and logged-in user. Install the
@@ -34,11 +31,7 @@ func SlidingLimitUser(ctx context.Context, _ *app.RequestContext) ([]string, err
 	if !ok {
 		return nil, ErrSlidingLimitUnauthenticated
 	}
-	tenant := kitexx.TenantID(ctx)
-	if kitexx.DynamicTenants() && tenant == "" {
-		return nil, ErrSlidingLimitTenantMissing
-	}
-	return []string{tenant, string(kitexx.Realm(ctx)), strconv.FormatInt(uid, 10)}, nil
+	return []string{strings.TrimSpace(os.Getenv(kitexx.TenantEnv)), string(kitexx.Realm(ctx)), strconv.FormatInt(uid, 10)}, nil
 }
 
 // SlidingLimit is route middleware that applies limiter in addition to the
@@ -58,11 +51,6 @@ func SlidingLimit(limiter *redisx.SlidingLimiter, key SlidingLimitKey) (app.Hand
 		if err != nil {
 			if errors.Is(err, ErrSlidingLimitUnauthenticated) {
 				c.AbortWithStatusJSON(401, map[string]any{"code": CodeUnauthenticated, "msg": "未登录"})
-				return
-			}
-			if errors.Is(err, ErrSlidingLimitTenantMissing) {
-				zlog.Ctx(ctx).Error("sliding limit: request has no tenant; install the tenant middleware before SlidingLimit", zlog.Err(err))
-				c.AbortWithStatusJSON(500, map[string]any{"code": 5000, "msg": "服务器内部错误"})
 				return
 			}
 			c.AbortWithStatusJSON(400, map[string]any{"code": kitexx.CodeBadParam, "msg": "请求参数错误"})

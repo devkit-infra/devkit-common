@@ -10,13 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/cloudwego/hertz/pkg/app"
-	"github.com/cloudwego/hertz/pkg/app/server"
 	"github.com/cloudwego/hertz/pkg/common/ut"
-	"github.com/redis/go-redis/v9"
 
-	"github.com/devkit-infra/devkit-common/authx"
 	"github.com/devkit-infra/devkit-common/config"
 	"github.com/devkit-infra/devkit-common/kitexx"
 	"github.com/devkit-infra/devkit-common/zlog/zlogtest"
@@ -52,73 +48,23 @@ func healthRuntime(t *testing.T, change func(*Config)) *kitexx.Runtime {
 	return rt
 }
 
-func TestProbesBypassGatewayChecks(t *testing.T) {
-	rt := healthRuntime(t, func(cfg *Config) {
-		rate, err := kitexx.ParseRate("1/m")
-		if err != nil {
-			t.Fatal(err)
-		}
-		cfg.Guard.Rate.PerIP = rate
-		cfg.Client.Device = kitexx.DeviceConfig{Required: true, Types: []string{"PC"}}
-	})
+func TestBusinessPortDoesNotMountProbes(t *testing.T) {
+	rt := healthRuntime(t, nil)
 	h, err := New(rt)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Probes live only on the metrics port, so existing gateways can still
+	// register their own /healthz or /readyz routes without panicking and the
+	// public port never leaks dependency checks.
+	h.GET("/healthz", func(_ context.Context, c *app.RequestContext) { c.String(200, "custom-healthz") })
+	h.GET("/readyz", func(_ context.Context, c *app.RequestContext) { c.String(200, "custom-readyz") })
 
-	srv := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
-	defer rdb.Close()
-	ver, err := authx.NewVerifier(authx.Config{Enabled: true, Issuer: "shop", Secret: "0123456789abcdef0123456789abcdef", Realm: authx.RealmMember, AccessTTL: config.Duration(time.Hour)}, rdb)
-	if err != nil {
-		t.Fatal(err)
+	if w := ut.PerformRequest(h.Engine, "GET", "/healthz", nil); w.Code != 200 || w.Body.String() != "custom-healthz" {
+		t.Errorf("GET /healthz: %d %q", w.Code, w.Body.String())
 	}
-	RequireLogin(h, ver, []byte(spec))
-	// A service's own tenant check, installed in app.Setup.
-	h.Use(func(ctx context.Context, c *app.RequestContext) {
-		if len(c.GetHeader("X-Tenant")) == 0 {
-			c.AbortWithStatus(403)
-			return
-		}
-		c.Next(ctx)
-	})
-	h.GET("/business", func(_ context.Context, c *app.RequestContext) { c.String(200, "ok") })
-
-	if w := ut.PerformRequest(h.Engine, "GET", "/readyz", nil); w.Code != 503 {
-		t.Errorf("before startup: /readyz %d %s", w.Code, w.Body.String())
-	}
-	rt.Health().MarkReady()
-	for i := 0; i < 5; i++ {
-		for _, path := range []string{"/healthz", "/readyz"} {
-			if w := ut.PerformRequest(h.Engine, "GET", path, nil); w.Code != 200 {
-				t.Errorf("%s: %d %s", path, w.Code, w.Body.String())
-			}
-		}
-	}
-	if w := ut.PerformRequest(h.Engine, "GET", "/business", nil); w.Body.String() == "ok" {
-		t.Error("business route lost its gateway checks")
-	}
-
-	// The same middleware also lets probes through when a service mounts it
-	// on its own engine.
-	custom := server.New(server.WithDisablePrintRoute(true))
-	custom.Use(Guard(custom, rt.Config.Guard, nil, "gateway"), Client(rt.Config.Client))
-	RequireLogin(custom, ver, []byte(spec))
-	for _, path := range []string{"/healthz", "/readyz", "/business"} {
-		custom.GET(path, func(_ context.Context, c *app.RequestContext) { c.String(200, "ok") })
-	}
-	for i := 0; i < 3; i++ {
-		for _, path := range []string{"/healthz", "/readyz"} {
-			if w := ut.PerformRequest(custom.Engine, "GET", path, nil); w.Code != 200 {
-				t.Errorf("custom engine %s: %d %s", path, w.Code, w.Body.String())
-			}
-		}
-	}
-	post := server.New(server.WithDisablePrintRoute(true))
-	RequireLogin(post, ver, []byte(spec))
-	post.POST("/healthz", func(_ context.Context, c *app.RequestContext) { c.String(200, "ok") })
-	if w := ut.PerformRequest(post.Engine, "POST", "/healthz", nil); w.Code != 401 {
-		t.Errorf("POST /healthz: %d, want 401", w.Code)
+	if w := ut.PerformRequest(h.Engine, "GET", "/readyz", nil); w.Code != 200 || w.Body.String() != "custom-readyz" {
+		t.Errorf("GET /readyz: %d %q", w.Code, w.Body.String())
 	}
 }
 
@@ -166,13 +112,12 @@ func TestHTTPShutdownWithoutNacosDrainsBeforeClosing(t *testing.T) {
 	stop := make(chan os.Signal, 1)
 	done := make(chan error, 1)
 	go func() { done <- run(h, rt.Config, stop) }()
-	addr := rt.Config.Service.Addr
-	waitHTTPProbe(t, addr, "/readyz", 200)
+	waitHTTPProbe(t, metrics, "/readyz", 200)
 
 	start := time.Now()
 	stop <- syscall.SIGTERM
-	waitHTTPProbe(t, addr, "/readyz", 503)
-	if code := httpProbe(addr, "/healthz"); code != 200 {
+	waitHTTPProbe(t, metrics, "/readyz", 503)
+	if code := httpProbe(metrics, "/healthz"); code != 200 {
 		t.Errorf("liveness while draining: %d", code)
 	}
 	select {

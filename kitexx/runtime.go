@@ -2,6 +2,7 @@ package kitexx
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net"
@@ -81,10 +82,12 @@ type Runtime struct {
 	// transaction of the change that needs it, Cancel while still pending.
 	Delay *delayx.Scheduler
 
-	jobs      []jobx.Job
-	providers map[string]*httpx.Client
-	starters  []starter
-	health    *Health
+	jobs       []jobx.Job
+	providers  map[string]*httpx.Client
+	starters   []starter
+	health     *Health
+	mysqlProbe *sql.DB
+	redisProbe *redis.Client
 }
 
 // TenantEnv names the environment variable a deployment sets to say which
@@ -511,6 +514,12 @@ func (rt *Runtime) openRedis() error {
 		return err
 	}
 	rt.Redis = cli
+	probeCfg := cfg.Redis
+	probeCfg.PoolSize = 1
+	if pcli, perr := redisx.Open(ctx, target, probeCfg, cfg.Service.Name); perr == nil {
+		rt.redisProbe = pcli
+		OnShutdownStage(StageInfra, "redis probe close", pcli.Close)
+	}
 	zlog.Info("redis connected", zlog.Str("addr", target.Addr), zlog.Int("db", target.DB),
 		zlog.Str("source", cfg.Redis.SourceName()), zlog.Str("role", cfg.Redis.RoleName()))
 	OnShutdownStage(StageInfra, "redis close", cli.Close)
@@ -570,8 +579,17 @@ func (rt *Runtime) openMySQL() error {
 		return err
 	}
 	rt.DB = db
-	rt.ReadDB = db
+	readDB, err := mysqlx.WrapReadOnly(db)
+	if err != nil {
+		_ = mysqlx.Close(db)
+		return err
+	}
+	rt.ReadDB = readDB
 	OnShutdownStage(StageInfra, "mysql close", func() error { return closeMySQL(db, rt.ReadDB) })
+	if probeDB, perr := mysqlx.OpenProbe(target); perr == nil {
+		rt.mysqlProbe = probeDB
+		OnShutdownStage(StageInfra, "mysql probe close", probeDB.Close)
+	}
 	if sqlDB, err := db.DB(); err == nil {
 		metricsx.RegisterDBStats(sqlDB, target.DB)
 	}

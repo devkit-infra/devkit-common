@@ -85,9 +85,6 @@ func New(rt *kitexx.Runtime, opts ...hconfig.Option) (*server.Hertz, error) {
 	all := append(base, opts...)
 	h := server.New(all...)
 	runtimes.Store(h, rt)
-	// Before any middleware: probes bypass login, rate limits, tenant and
-	// client checks, including middleware the service adds later.
-	registerProbes(h, rt.Health())
 	trusted, err := cfg.Client.Trusted()
 	if err != nil {
 		return nil, err
@@ -197,9 +194,6 @@ func runWithRuntime(h *server.Hertz, rt *kitexx.Runtime, cfg Config, stop <-chan
 		defer runtimes.Delete(h)
 	}
 	health := rt.Health()
-	if _, ok := runtimes.Load(h); !ok {
-		registerProbes(h, health)
-	}
 	stop, stopRelay := relayStop(stop, health)
 	defer stopRelay()
 	teardown := func() {

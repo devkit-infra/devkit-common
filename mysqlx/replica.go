@@ -8,7 +8,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
+	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -111,6 +113,39 @@ func readStatementAllowed(query string) bool {
 		return true
 	}
 	return false
+}
+
+// WrapReadOnly returns a read-only GORM handle sharing the underlying *sql.DB
+// pool of primary. Writes (Create, Update, Delete, or non-read raw SQL) fail
+// with ErrReadOnly so environments without mysql.read_addr enforce the same
+// contract as deployments with a read replica.
+func WrapReadOnly(primary *gorm.DB) (*gorm.DB, error) {
+	if primary == nil {
+		return nil, nil
+	}
+	sqlDB, err := primary.DB()
+	if err != nil {
+		return nil, fmt.Errorf("mysqlx: read-only handle: %w", err)
+	}
+	db, err := gorm.Open(mysql.New(mysql.Config{
+		Conn:                      sqlDB,
+		SkipInitializeWithVersion: true,
+	}), &gorm.Config{
+		Logger:                 primary.Logger,
+		SkipDefaultTransaction: true,
+		PrepareStmt:            false,
+		NowFunc:                func() time.Time { return time.Now().UTC() },
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mysqlx: read-only handle: %w", err)
+	}
+	if err := traceStatements(db); err != nil {
+		return nil, fmt.Errorf("mysqlx: read-only tracing: %w", err)
+	}
+	if err := guardReadOnly(db); err != nil {
+		return nil, fmt.Errorf("mysqlx: read-only guard: %w", err)
+	}
+	return db, nil
 }
 
 func guardReadOnly(db *gorm.DB) error {

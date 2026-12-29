@@ -244,8 +244,15 @@ func takeoverIdentity(cfg Config, m *config.TakeoverMarker) (server ServiceIdent
 	return server, tokenPath
 }
 
+var warnedMissingSvcToken atomic.Bool
+
 func clientTokenPathOf(cfg Config) string {
-	_, path := takeoverIdentity(cfg, takeover())
+	m := takeover()
+	_, path := takeoverIdentity(cfg, m)
+	if path == "" && m == nil && !config.IsLocal() && warnedMissingSvcToken.CompareAndSwap(false, true) {
+		zlog.Warn("service_identity.dir is not set; RPC client will not attach a service token (calls to services with service_identity.mode=enforce will be rejected)",
+			zlog.Str("hint", "set service_identity.dir or SERVICE_IDENTITY_DIR on callers as well"))
+	}
 	return path
 }
 

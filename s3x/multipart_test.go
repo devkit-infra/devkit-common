@@ -121,11 +121,18 @@ func exerciseStorage(t *testing.T, c *Client, backend string) {
 	}
 
 	t.Run("options", func(t *testing.T) {
-		if err := c.Put(ctx, "opts/a", strings.NewReader("0123456789"), "application/octet-stream", opts...); err != nil {
+		// Compile-time check that *Client keeps its legacy Put/PutBytes/PresignPut signatures.
+		var _ interface {
+			Put(context.Context, string, io.Reader, string) error
+			PutBytes(context.Context, string, []byte, string) error
+			PresignPut(context.Context, string, string, time.Duration) (string, error)
+		} = c
+
+		if err := c.PutWithOptions(ctx, "opts/a", strings.NewReader("0123456789"), "application/octet-stream", opts...); err != nil {
 			t.Fatal(err)
 		}
 		checkMeta(t, "opts/a")
-		if err := c.PutBytes(ctx, "opts/b", []byte("b"), "", opts...); err != nil {
+		if err := c.PutBytesWithOptions(ctx, "opts/b", []byte("b"), "", opts...); err != nil {
 			t.Fatal(err)
 		}
 		checkMeta(t, "opts/b")
@@ -140,16 +147,16 @@ func exerciseStorage(t *testing.T, c *Client, backend string) {
 		putPresigned(t, p.URL, []byte("c"), p.Headers)
 		checkMeta(t, "opts/c")
 
-		u, err := c.PresignPut(ctx, "opts/d", "", time.Minute, opts...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		parsed, _ := url.Parse(u)
+		parsed, _ := url.Parse(p.URL)
 		signed := parsed.Query().Get("X-Amz-SignedHeaders")
 		for _, h := range []string{"cache-control", "content-disposition", "x-amz-meta-owner"} {
 			if !strings.Contains(signed, h) {
 				t.Errorf("signed headers %q lack %s", signed, h)
 			}
+		}
+
+		if u, err := c.PresignPut(ctx, "opts/d", "text/plain", time.Minute); err != nil || u == "" {
+			t.Fatalf("PresignPut: u=%q err=%v", u, err)
 		}
 	})
 
@@ -474,7 +481,7 @@ func TestMultipartValidationAndPagination(t *testing.T) {
 		WithMetadata(map[string]string{"bad name": "v"}),
 		WithMetadata(map[string]string{"A": "1", "a": "2"}),
 	} {
-		if err := c.PutBytes(ctx, "a", []byte("x"), "", opt); err == nil {
+		if err := c.PutBytesWithOptions(ctx, "a", []byte("x"), "", opt); err == nil {
 			t.Errorf("invalid option %d accepted", i)
 		}
 	}

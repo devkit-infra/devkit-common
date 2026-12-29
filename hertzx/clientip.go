@@ -232,7 +232,7 @@ func Edge(trusted []*net.IPNet, edges *kitexx.EdgeSet) app.HandlerFunc {
 		case edgePeerOutside:
 			log.Warn("edge connection outside the edge's ranges: a leaked key or a stale peer_cidrs", zlog.Str("peer", r.peer))
 		}
-		if edges.Required && r.ip == "" && !isFrameworkPath(string(c.Path())) && !isProbeRequest(c) {
+		if edges.Required && r.ip == "" && !isFrameworkPath(string(c.Path())) {
 			metricsx.HTTPRequestsRejected.WithLabelValues("not_via_edge").Inc()
 			c.AbortWithStatusJSON(403, map[string]any{"code": kitexx.CodeNotViaEdge, "msg": "请求未经平台入口"})
 			return

@@ -157,7 +157,9 @@ func (rt *Runtime) readinessChecks() []*readinessCheck {
 	}
 	if rt.Config.MySQL.Enabled {
 		fn := missing("mysql")
-		if db := rt.DB; db != nil {
+		if probeDB := rt.mysqlProbe; probeDB != nil {
+			fn = func(ctx context.Context) error { return probeDB.PingContext(ctx) }
+		} else if db := rt.DB; db != nil {
 			fn = func(ctx context.Context) error {
 				sqlDB, err := db.DB()
 				if err != nil {
@@ -170,7 +172,9 @@ func (rt *Runtime) readinessChecks() []*readinessCheck {
 	}
 	if rt.Config.Redis.Enabled {
 		fn := missing("redis")
-		if rdb := rt.Redis; rdb != nil {
+		if rdb := rt.redisProbe; rdb != nil {
+			fn = func(ctx context.Context) error { return rdb.Ping(ctx).Err() }
+		} else if rdb := rt.Redis; rdb != nil {
 			fn = func(ctx context.Context) error { return rdb.Ping(ctx).Err() }
 		}
 		checks = append(checks, &readinessCheck{name: "redis", critical: true, fn: fn})

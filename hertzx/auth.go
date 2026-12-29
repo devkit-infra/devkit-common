@@ -36,7 +36,7 @@ func RequireLogin(h *server.Hertz, v *authx.Verifier, spec []byte, publicPaths .
 		rawPath := string(c.Path())
 		routePath := openapiPath(c)
 		method := string(c.Method())
-		if isFrameworkPath(rawPath) || isProbeRequest(c) || public[method+" "+routePath] || public[routePath] || public[method+" "+rawPath] || public[rawPath] {
+		if isFrameworkPath(rawPath) || public[method+" "+routePath] || public[routePath] || public[method+" "+rawPath] || public[rawPath] {
 			c.Next(ctx)
 			return
 		}

@@ -89,7 +89,7 @@ func RequirePermission(h *server.Hertz, load PermissionLoader, opts ...Permissio
 	}
 	h.Use(func(ctx context.Context, c *app.RequestContext) {
 		point, ok := required[string(c.Method())+" "+openapiPath(c)]
-		if !ok || isProbeRequest(c) {
+		if !ok {
 			c.Next(ctx)
 			return
 		}

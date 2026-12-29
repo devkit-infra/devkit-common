@@ -17,7 +17,7 @@ func TestPathSignatureRejectsExtraQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signed, err := s.Sign(SignRequest{Key: "svc/video/a.m3u8", TTL: time.Minute})
+	signed, err := s.Sign(SignRequest{Key: "svc/video/a.m3u8", Directory: "svc/video", TTL: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}

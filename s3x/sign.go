@@ -31,8 +31,9 @@ var ErrInvalidSignature = errors.New("s3x: invalid or expired signature")
 type SignRequest struct {
 	Key string
 	TTL time.Duration
-	// Directory is the directory a path signature authorizes. Empty: the
-	// directory containing Key. Query signatures authorize Key only.
+	// Directory is the directory a path signature authorizes. Path signing
+	// requires an explicit Directory (e.g. via WithDirectory); query signing
+	// authorizes Key only.
 	Directory string
 	// Region selects among CDN lines; individual signers ignore it.
 	Region string
@@ -246,13 +247,10 @@ func (s *HMACSigner) Sign(req SignRequest) (string, error) {
 	}
 	dir := req.Directory
 	if dir == "" {
-		i := strings.LastIndex(req.Key, "/")
-		if i >= 0 {
-			dir = req.Key[:i]
-		}
+		return "", fmt.Errorf("s3x: path signing requires an explicit directory (pass WithDirectory); use query signing for single-object URLs")
 	}
 	if err := checkSignedPath(dir); err != nil || !s.validScope(dir) {
-		return "", fmt.Errorf("s3x: path signing needs an object inside a subdirectory of the service; use query signing for other objects")
+		return "", fmt.Errorf("s3x: path signing needs an explicit subdirectory of the service; use query signing for single-object URLs")
 	}
 	if !strings.HasPrefix(req.Key, dir+"/") {
 		return "", fmt.Errorf("s3x: key %q is not inside directory %q", req.Key, dir)

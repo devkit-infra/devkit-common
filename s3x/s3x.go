@@ -460,8 +460,15 @@ func (c *Client) run(ctx context.Context, op, key string, withTimeout bool, fn f
 }
 
 // Put stores r under key with the content type. Keys are paths like
-// "avatars/42.png", under the service's prefix.
-func (c *Client) Put(ctx context.Context, key string, r io.Reader, contentType string, opts ...PutOption) error {
+// "avatars/42.png", under the service's prefix. Use PutWithOptions to attach
+// Cache-Control, Content-Disposition or user metadata.
+func (c *Client) Put(ctx context.Context, key string, r io.Reader, contentType string) error {
+	return c.PutWithOptions(ctx, key, r, contentType)
+}
+
+// PutWithOptions stores r under key with the content type and optional headers
+// or user metadata.
+func (c *Client) PutWithOptions(ctx context.Context, key string, r io.Reader, contentType string, opts ...PutOption) error {
 	return c.do(ctx, "put", key, func(ctx context.Context) error {
 		o, err := collectPutOptions(opts)
 		if err != nil {
@@ -477,9 +484,15 @@ func (c *Client) Put(ctx context.Context, key string, r io.Reader, contentType s
 	})
 }
 
-// PutBytes is Put for a byte slice.
-func (c *Client) PutBytes(ctx context.Context, key string, data []byte, contentType string, opts ...PutOption) error {
-	return c.Put(ctx, key, bytes.NewReader(data), contentType, opts...)
+// PutBytes is Put for a byte slice. Use PutBytesWithOptions to attach headers
+// or user metadata.
+func (c *Client) PutBytes(ctx context.Context, key string, data []byte, contentType string) error {
+	return c.PutWithOptions(ctx, key, bytes.NewReader(data), contentType)
+}
+
+// PutBytesWithOptions is PutWithOptions for a byte slice.
+func (c *Client) PutBytesWithOptions(ctx context.Context, key string, data []byte, contentType string, opts ...PutOption) error {
+	return c.PutWithOptions(ctx, key, bytes.NewReader(data), contentType, opts...)
 }
 
 // Get returns the object's content (close it) and its metadata. Waiting for
@@ -704,21 +717,12 @@ func (c *Client) PresignGet(ctx context.Context, key string, ttl time.Duration) 
 }
 
 // PresignPut returns a URL a client can PUT the file to directly for ttl,
-// with the content type it must send.
-//
-// When passing PutOption values, use PresignPutRequest instead: those options
-// add signed headers, and PresignPut returns only the URL. The client must
-// send every header returned by PresignPutRequest, otherwise S3 refuses the
-// upload with SignatureDoesNotMatch.
-func (c *Client) PresignPut(ctx context.Context, key, contentType string, ttl time.Duration, opts ...PutOption) (string, error) {
+// with the content type it must send. To attach PutOption values (which add
+// signed headers the client must send), use PresignPutRequest.
+func (c *Client) PresignPut(ctx context.Context, key, contentType string, ttl time.Duration) (string, error) {
 	var u string
 	err := c.do(ctx, "presign_put", key, func(ctx context.Context) error {
-		o, err := collectPutOptions(opts)
-		if err != nil {
-			return err
-		}
-		in := &s3.PutObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(c.full(key)),
-			CacheControl: optional(o.cacheControl), ContentDisposition: optional(o.contentDisposition), Metadata: o.metadata}
+		in := &s3.PutObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(c.full(key))}
 		if contentType != "" {
 			in.ContentType = aws.String(contentType)
 		}

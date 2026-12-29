@@ -28,7 +28,12 @@ func TestPathSignatureInheritedByHLS(t *testing.T) {
 	s.now = func() time.Time { return now }
 	c := &Client{prefix: "svc"}
 
-	signed, err := c.SignWith(s, "video/42/master.m3u8", time.Minute)
+	// Path signing refuses to infer a directory unless WithDirectory is passed.
+	if _, err := c.SignWith(s, "video/42/master.m3u8", time.Minute); err == nil {
+		t.Fatal("path signing without WithDirectory should fail")
+	}
+
+	signed, err := c.SignWith(s, "video/42/master.m3u8", time.Minute, WithDirectory("video/42"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,12 +134,34 @@ func TestQuerySignature(t *testing.T) {
 		t.Errorf("query URL verified as path: %v", err)
 	}
 	p, _ := NewPathSigner(cfg)
-	pathURL, err := c.SignWith(p, "dir/a", time.Minute)
+	pathURL, err := c.SignWith(p, "dir/a", time.Minute, WithDirectory("dir"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if key, err := VerifyPathSignature(cfg, pathURL); err != nil || key != "svc/dir/a" {
 		t.Errorf("path verification: %q %v", key, err)
+	}
+	// Default CDN line mode is query (single-object authorization): sibling and
+	// descendant paths must not verify with the same signature.
+	cdnCfg := CDNConfig{Lines: []CDNLineConfig{{Name: "main", BaseURL: "https://cdn.example.com", Secret: testSecret}}}
+	privCDN, _, err := cdnCfg.open("svc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defURL, err := privCDN.Sign(SignRequest{Key: "svc/kyc/1001.jpg", TTL: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := privCDN.Verify(defURL); err != nil || got != "svc/kyc/1001.jpg" {
+		t.Fatalf("default mode verify: %q %v", got, err)
+	}
+	for _, tampered := range []string{
+		strings.Replace(defURL, "1001.jpg", "1002.jpg", 1),
+		strings.Replace(defURL, "1001.jpg", "sub/dir/secret.pdf", 1),
+	} {
+		if _, err := privCDN.Verify(tampered); !errors.Is(err, ErrInvalidSignature) {
+			t.Errorf("default mode verified tampered URL %q: %v", tampered, err)
+		}
 	}
 	q.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
 	if _, err := q.Verify(signed); !errors.Is(err, ErrInvalidSignature) {

@@ -196,7 +196,11 @@ func New(t testing.TB, service string, opts ...Option) *Runtime {
 	// MySQL
 	if o.mysql || o.migrations != "" {
 		rt.DB = openMySQL(t, service, o.migrations, o.fresh)
-		rt.ReadDB = rt.DB
+		readDB, err := mysqlx.WrapReadOnly(rt.DB)
+		if err != nil {
+			t.Fatalf("testx: mysql read-only handle: %v", err)
+		}
+		rt.ReadDB = readDB
 		rt.Config.MySQL.Enabled = true
 		on := true
 		rt.Config.MySQL.AutoMigrate = &on
