@@ -30,6 +30,7 @@ import (
 
 	"github.com/devkit-infra/devkit-common/config"
 	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/tenantx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
 
@@ -246,9 +247,13 @@ type Client struct {
 	target  Target
 	service string
 	tenant  string
-	tracer  *kotel.Tracer
-	hooks   []kgo.Hook
-	prod    *kgo.Client
+	// perRequest: every request names its tenant (tenant.mode request). An
+	// event is then the tenant's of the request that published it, not the
+	// deployment's, and a handler runs as that tenant.
+	perRequest bool
+	tracer     *kotel.Tracer
+	hooks      []kgo.Hook
+	prod       *kgo.Client
 
 	mu   sync.Mutex
 	subs []subscription
@@ -291,6 +296,33 @@ type Client struct {
 // handler 中途被杀，占位到期，重投的事件会被再处理一次（v0.82.0 之前键在 handler 之前就写成
 // 已处理，这样的事件被当成重复跳过、丢失）。所以 handler 必须能重跑。
 func (c *Client) SetDedupe(rdb *redis.Client) { c.dedupe = rdb }
+
+// ErrNoTenant: every request names its tenant (tenant.mode request), and
+// this one names none: an event that would be nobody's is not published, and
+// one that arrives is not handled.
+var ErrNoTenant = errors.New("kafkax: no tenant: with tenant.mode request an event belongs to the tenant of the request (tenantx.With)")
+
+// SetTenantPerRequest switches the client to tenant.mode request. The
+// runtime calls it before anything is published or consumed.
+//
+// Publishing: the event's tenant_id is the tenant of ctx; without one the
+// event is refused (ErrNoTenant). Work that belongs to no single tenant puts
+// the tenant it acts for into its ctx itself.
+// Consuming: the handler's ctx is the event's tenant's (tenantx.ID), so what
+// the handler calls and writes is that tenant's; an event without a valid
+// tenant_id goes to the dead-letter topic.
+func (c *Client) SetTenantPerRequest() { c.perRequest = true }
+
+// eventTenant is the tenant_id of an event published with ctx.
+func (c *Client) eventTenant(ctx context.Context) (string, error) {
+	if !c.perRequest {
+		return c.tenant, nil
+	}
+	if id := tenantx.ID(ctx); id != "" {
+		return id, nil
+	}
+	return "", ErrNoTenant
+}
 
 const (
 	// inFlight starts the value of a dedupe key while the event is being
@@ -573,7 +605,11 @@ func (c *Client) Publish(ctx context.Context, topic, key, eventType string, data
 	if err != nil {
 		return fmt.Errorf("kafkax: encode %s: %w", eventType, err)
 	}
-	ev := Event{ID: uuid.NewString(), Type: eventType, TenantID: c.tenant, Time: time.Now().UnixMilli(), Data: payload}
+	tenant, err := c.eventTenant(ctx)
+	if err != nil {
+		return fmt.Errorf("kafkax: publish %s to %s: %w", eventType, topic, err)
+	}
+	ev := Event{ID: uuid.NewString(), Type: eventType, TenantID: tenant, Time: time.Now().UnixMilli(), Data: payload}
 	value, err := json.Marshal(ev)
 	if err != nil {
 		return fmt.Errorf("kafkax: encode envelope: %w", err)
@@ -808,6 +844,18 @@ func (c *Client) process(ctx context.Context, r *kgo.Record, h Handler) error {
 	defer func() { metricsx.KafkaHandleDuration.WithLabelValues(r.Topic).Observe(time.Since(start).Seconds()) }()
 	log = log.With(zlog.Str("type", ev.Type), zlog.Str("event_id", ev.ID))
 	span.SetAttributes(attribute.String("event.type", ev.Type), attribute.String("event.id", ev.ID))
+	if c.perRequest {
+		// The handler runs as the event's tenant. An event that names none is
+		// nobody's: handling it would be handling it for everybody.
+		tctx, terr := tenantx.With(ctx, ev.TenantID)
+		if terr != nil {
+			log.Error("event without a tenant", zlog.Err(ErrNoTenant))
+			return fmt.Errorf("event %s: %w", ev.ID, ErrNoTenant)
+		}
+		ctx = zlog.CtxWith(tctx, zlog.Str("tenant", ev.TenantID))
+		log = log.With(zlog.Str("tenant", ev.TenantID))
+		span.SetAttributes(attribute.String("tenant.id", ev.TenantID))
+	}
 	claimed, dup, err := c.claim(ctx, stopping, r.Topic, ev.ID, log)
 	if err != nil {
 		return err // stopping while another consumer had the event in flight: it is redelivered

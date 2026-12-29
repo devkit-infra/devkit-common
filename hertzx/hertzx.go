@@ -120,6 +120,14 @@ func New(rt *kitexx.Runtime, opts ...hconfig.Option) (*server.Hertz, error) {
 	}
 	// after the guard's body limit: the request_id of the body, for the RPC calls
 	h.Use(RequestID())
+	// tenant.mode request: whose the request is, before the login check (RequireLogin comes after New)
+	if err := cfg.Tenant.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.Tenant.PerRequest() {
+		h.Use(tenantEntry(h))
+		zlog.Info("tenant per request: the server needs a resolver (hertzx.Tenants) and every request a tenant")
+	}
 	zlog.Info("guard on", zlog.Int("max_body_bytes", int64(cfg.Guard.MaxBody())), zlog.Dur("timeout", cfg.Guard.RequestTimeout()), zlog.Str("rate_per_ip", cfg.Guard.PerIP().String()))
 	return h, nil
 }
@@ -203,6 +211,10 @@ func runWithRuntime(h *server.Hertz, rt *kitexx.Runtime, cfg Config, stop <-chan
 	}
 	addr, err := kitexx.ListenAddr(cfg.Service.Addr)
 	if err != nil {
+		teardown()
+		return err
+	}
+	if err := checkTenantResolver(h, cfg); err != nil {
 		teardown()
 		return err
 	}
@@ -409,6 +421,9 @@ func RequestLog() app.HandlerFunc {
 		fields := []zlog.Field{zlog.Int("status", status), zlog.Dur("latency", time.Since(start)), zlog.Str("client", c.ClientIP())}
 		if d := c.GetString(deviceCtxKey); d != "" {
 			fields = append(fields, zlog.Str("device", d))
+		}
+		if t := c.GetString(tenantCtxKey); t != "" {
+			fields = append(fields, zlog.Str("tenant", t))
 		}
 		if e := c.GetString(edgeNameCtxKey); e != "" {
 			fields = append(fields, zlog.Str("edge", e))

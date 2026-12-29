@@ -30,6 +30,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/tenantx"
 )
 
 // Realm is the kind of principal a token stands for. Each gateway accepts
@@ -143,11 +144,14 @@ func (c Config) Validate(verifier bool) error {
 
 // Identity is who a request is from, as the gateway established it.
 type Identity struct {
-	Realm Realm
-	UID   int64
-	SID   string // session id
-	JTI   string // access token id
-	Exp   time.Time
+	// Tenant is the tenant the login is of, where each request names its
+	// tenant (tenantx); "" in a deployment that is one tenant's.
+	Tenant string
+	Realm  Realm
+	UID    int64
+	SID    string // session id
+	JTI    string // access token id
+	Exp    time.Time
 }
 
 // Tokens is what a login or refresh returns.
@@ -174,11 +178,26 @@ var (
 
 // Keys in Redis. They are ser-auth's data; the gateways read them through
 // this package only.
-func keySession(realm Realm, uid int64) string {
-	return "auth:sess:" + string(realm) + ":" + strconv.FormatInt(uid, 10)
+//
+// A principal is a uid of a realm, and where each request names its tenant
+// (tenantx) a uid of a realm of a tenant: two tenants number their users
+// independently, and uid 7 of one must not end the session of uid 7 of the
+// other. The two keys that are named after the principal therefore carry the
+// tenant, as "t:<tenant>:<realm>", which no realm name can be (a realm has no
+// colon). Without a tenant the keys are what they always were. The other keys
+// are named after random ids (session, token, refresh token) and need none.
+func principal(tenant string, realm Realm, uid int64) string {
+	p := string(realm) + ":" + strconv.FormatInt(uid, 10)
+	if tenant == "" {
+		return p
+	}
+	return "t:" + tenant + ":" + p
 }
-func keySessionSet(realm Realm, uid int64) string {
-	return "auth:sessions:" + string(realm) + ":" + strconv.FormatInt(uid, 10)
+func keySession(tenant string, realm Realm, uid int64) string {
+	return "auth:sess:" + principal(tenant, realm, uid)
+}
+func keySessionSet(tenant string, realm Realm, uid int64) string {
+	return "auth:sessions:" + principal(tenant, realm, uid)
 }
 func keyRefresh(hash string) string     { return "auth:rt:" + hash }
 func keyUsed(hash string) string        { return "auth:rtused:" + hash }
@@ -249,6 +268,9 @@ type claims struct {
 	jwt.RegisteredClaims
 	Realm Realm  `json:"typ"`
 	SID   string `json:"sid"`
+	// Tenant binds the token to the tenant it was issued for (tenantx); a
+	// token of a deployment that is one tenant's has none.
+	Tenant string `json:"tid,omitempty"`
 }
 
 func randomID(n int) string {
@@ -328,9 +350,10 @@ func RevokeReason(err error) string {
 }
 
 type refreshRecord struct {
-	Realm Realm  `json:"realm"`
-	UID   int64  `json:"uid"`
-	SID   string `json:"sid"`
+	Realm  Realm  `json:"realm"`
+	UID    int64  `json:"uid"`
+	SID    string `json:"sid"`
+	Tenant string `json:"tenant,omitempty"`
 }
 
 // loginSingleScript atomically ends every previous session of the principal
@@ -378,30 +401,33 @@ return 0`)
 // already verified, and returns its tokens. With single_session the
 // previous session of the principal ends atomically.
 func (i *Issuer) Login(ctx context.Context, realm Realm, uid int64) (Tokens, error) {
+	// The tenant of the request, when requests name one: the session and
+	// its tokens are that tenant's.
+	tenant := tenantx.ID(ctx)
 	sid := randomID(16)
 	ttl := i.cfg.RefreshTTL.Or(defaultRefreshTTL)
 	if i.cfg.singleSession() {
 		err := loginSingleScript.Run(ctx, i.rdb,
-			[]string{keySession(realm, uid), keySessionSet(realm, uid)},
+			[]string{keySession(tenant, realm, uid), keySessionSet(tenant, realm, uid)},
 			"auth:sid:", "auth:ended:", sid, strconv.FormatInt(uid, 10), ttl.Milliseconds(), ReasonReplaced,
 		).Err()
 		if err != nil {
 			return Tokens{}, fmt.Errorf("authx: start session: %w", err)
 		}
-		return i.issue(ctx, realm, uid, sid)
+		return i.issue(ctx, tenant, realm, uid, sid)
 	}
 	pipe := i.rdb.TxPipeline()
-	pipe.Set(ctx, keySession(realm, uid), sid, ttl)
-	pipe.SAdd(ctx, keySessionSet(realm, uid), sid)
-	pipe.Expire(ctx, keySessionSet(realm, uid), ttl)
+	pipe.Set(ctx, keySession(tenant, realm, uid), sid, ttl)
+	pipe.SAdd(ctx, keySessionSet(tenant, realm, uid), sid)
+	pipe.Expire(ctx, keySessionSet(tenant, realm, uid), ttl)
 	pipe.Set(ctx, keySessionAlive(sid), strconv.FormatInt(uid, 10), ttl)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return Tokens{}, fmt.Errorf("authx: start session: %w", err)
 	}
-	return i.issue(ctx, realm, uid, sid)
+	return i.issue(ctx, tenant, realm, uid, sid)
 }
 
-func (i *Issuer) issue(ctx context.Context, realm Realm, uid int64, sid string) (Tokens, error) {
+func (i *Issuer) issue(ctx context.Context, tenant string, realm Realm, uid int64, sid string) (Tokens, error) {
 	now := i.now()
 	accessTTL, refreshTTL := i.cfg.AccessTTL.Or(defaultAccessTTL), i.cfg.RefreshTTL.Or(defaultRefreshTTL)
 	jti := randomID(12)
@@ -413,7 +439,7 @@ func (i *Issuer) issue(ctx context.Context, realm Realm, uid int64, sid string) 
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(accessTTL)),
 		},
-		Realm: realm, SID: sid,
+		Realm: realm, SID: sid, Tenant: tenant,
 	}
 	var access string
 	var err error
@@ -428,7 +454,7 @@ func (i *Issuer) issue(ctx context.Context, realm Realm, uid int64, sid string) 
 		return Tokens{}, fmt.Errorf("authx: sign: %w", err)
 	}
 	refresh := randomID(32)
-	rec, _ := json.Marshal(refreshRecord{Realm: realm, UID: uid, SID: sid})
+	rec, _ := json.Marshal(refreshRecord{Realm: realm, UID: uid, SID: sid, Tenant: tenant})
 	if err := i.rdb.Set(ctx, keyRefresh(hashToken(refresh)), rec, refreshTTL).Err(); err != nil {
 		return Tokens{}, fmt.Errorf("authx: store refresh token: %w", err)
 	}
@@ -449,7 +475,8 @@ func (i *Issuer) Refresh(ctx context.Context, refreshToken string) (Tokens, erro
 		if used != "" {
 			var rec refreshRecord
 			if json.Unmarshal([]byte(used), &rec) == nil {
-				if rerr := i.RevokeAll(ctx, rec.Realm, rec.UID, ReasonRefreshReplayed); rerr != nil {
+				// The sessions of the principal the token was of, whatever tenant it is presented under: it leaked.
+				if rerr := i.revokeAll(ctx, rec.Tenant, rec.Realm, rec.UID, ReasonRefreshReplayed); rerr != nil {
 					return Tokens{}, rerr
 				}
 			}
@@ -462,6 +489,12 @@ func (i *Issuer) Refresh(ctx context.Context, refreshToken string) (Tokens, erro
 	}
 	var rec refreshRecord
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		return Tokens{}, ErrRefreshInvalid
+	}
+	// A refresh token is its tenant's: presented under another tenant (or
+	// under none, or a token of no tenant under one) it is nobody's here.
+	// It is left as it is, its owner can still use it.
+	if rec.Tenant != tenantx.ID(ctx) {
 		return Tokens{}, ErrRefreshInvalid
 	}
 	// The session must still be alive (not logged out, not replaced). A Redis
@@ -480,12 +513,12 @@ func (i *Issuer) Refresh(ctx context.Context, refreshToken string) (Tokens, erro
 	pipe.Set(ctx, keyUsed(h), raw, ttl)
 	// Extend the session's alive marker and index to match the newly issued refresh token's life.
 	pipe.Expire(ctx, keySessionAlive(rec.SID), ttl)
-	pipe.Expire(ctx, keySessionSet(rec.Realm, rec.UID), ttl)
-	pipe.Expire(ctx, keySession(rec.Realm, rec.UID), ttl)
+	pipe.Expire(ctx, keySessionSet(rec.Tenant, rec.Realm, rec.UID), ttl)
+	pipe.Expire(ctx, keySession(rec.Tenant, rec.Realm, rec.UID), ttl)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return Tokens{}, fmt.Errorf("authx: rotate: %w", err)
 	}
-	return i.issue(ctx, rec.Realm, rec.UID, rec.SID)
+	return i.issue(ctx, rec.Tenant, rec.Realm, rec.UID, rec.SID)
 }
 
 // Logout ends the session the refresh or access token belongs to and
@@ -527,7 +560,7 @@ func (i *Issuer) Logout(ctx context.Context, refreshToken, accessToken string) e
 				parsed = c
 				if !haveTarget && c.SID != "" {
 					uid, _ := strconv.ParseInt(c.Subject, 10, 64)
-					target = refreshRecord{Realm: c.Realm, UID: uid, SID: c.SID}
+					target = refreshRecord{Realm: c.Realm, UID: uid, SID: c.SID, Tenant: c.Tenant}
 					haveTarget = true
 				}
 			}
@@ -539,10 +572,10 @@ func (i *Issuer) Logout(ctx context.Context, refreshToken, accessToken string) e
 			return fmt.Errorf("authx: end session: %w", err)
 		}
 		if target.Realm != "" && target.UID > 0 {
-			if err := clearCurrentSessionScript.Run(ctx, i.rdb, []string{keySession(target.Realm, target.UID)}, target.SID).Err(); err != nil {
+			if err := clearCurrentSessionScript.Run(ctx, i.rdb, []string{keySession(target.Tenant, target.Realm, target.UID)}, target.SID).Err(); err != nil {
 				return fmt.Errorf("authx: clear current session: %w", err)
 			}
-			if err := i.rdb.SRem(ctx, keySessionSet(target.Realm, target.UID), target.SID).Err(); err != nil {
+			if err := i.rdb.SRem(ctx, keySessionSet(target.Tenant, target.Realm, target.UID), target.SID).Err(); err != nil {
 				return fmt.Errorf("authx: remove session from set: %w", err)
 			}
 		}
@@ -563,12 +596,19 @@ func (i *Issuer) Logout(ctx context.Context, refreshToken, accessToken string) e
 // the gateway checks the session. reason is the project's word for why
 // (disabled, password_reset, ...); the gateway's 1005 answer carries it.
 // Empty means unknown.
+//
+// Where requests name their tenant, the principal is the uid of the realm of
+// the request's tenant (tenantx).
 func (i *Issuer) RevokeAll(ctx context.Context, realm Realm, uid int64, reason string) error {
-	sids, err := i.rdb.SMembers(ctx, keySessionSet(realm, uid)).Result()
+	return i.revokeAll(ctx, tenantx.ID(ctx), realm, uid, reason)
+}
+
+func (i *Issuer) revokeAll(ctx context.Context, tenant string, realm Realm, uid int64, reason string) error {
+	sids, err := i.rdb.SMembers(ctx, keySessionSet(tenant, realm, uid)).Result()
 	if err != nil {
 		return fmt.Errorf("authx: list sessions: %w", err)
 	}
-	cur, err := i.rdb.Get(ctx, keySession(realm, uid)).Result()
+	cur, err := i.rdb.Get(ctx, keySession(tenant, realm, uid)).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("authx: read current session: %w", err)
 	}
@@ -580,7 +620,7 @@ func (i *Issuer) RevokeAll(ctx context.Context, realm Realm, uid int64, reason s
 			return fmt.Errorf("authx: end session: %w", err)
 		}
 	}
-	if err := i.rdb.Del(ctx, keySession(realm, uid), keySessionSet(realm, uid)).Err(); err != nil {
+	if err := i.rdb.Del(ctx, keySession(tenant, realm, uid), keySessionSet(tenant, realm, uid)).Err(); err != nil {
 		return fmt.Errorf("authx: clear sessions: %w", err)
 	}
 	return nil
@@ -672,6 +712,12 @@ func (v *Verifier) Verify(ctx context.Context, accessToken string) (Identity, er
 	if c.Realm != v.cfg.Realm {
 		return Identity{}, ErrInvalidToken
 	}
+	// The token must be of the tenant the request is for: another tenant's
+	// login is no login here, and neither is a token without a tenant where
+	// requests name one, or a tenant's token where they do not.
+	if c.Tenant != tenantx.ID(ctx) {
+		return Identity{}, ErrInvalidToken
+	}
 	uid, err := strconv.ParseInt(c.Subject, 10, 64)
 	if err != nil || uid <= 0 {
 		return Identity{}, ErrInvalidToken
@@ -688,7 +734,7 @@ func (v *Verifier) Verify(ctx context.Context, accessToken string) (Identity, er
 	if alive.Val() == 0 {
 		return Identity{}, revoked(ctx, v.rdb, c.SID)
 	}
-	return Identity{Realm: c.Realm, UID: uid, SID: c.SID, JTI: c.ID, Exp: c.ExpiresAt.Time}, nil
+	return Identity{Tenant: c.Tenant, Realm: c.Realm, UID: uid, SID: c.SID, JTI: c.ID, Exp: c.ExpiresAt.Time}, nil
 }
 
 // TokenChecker checks an access token's signature and claims alone, with no
@@ -725,7 +771,8 @@ func NewTokenChecker(publicKeys []string, issuer string) (*TokenChecker, error) 
 	return &TokenChecker{keys: k, issuer: c.issuer()}, nil
 }
 
-// Check returns who the token is for, or ErrInvalidToken.
+// Check returns who the token is for, or ErrInvalidToken. It has no request
+// to compare the token's tenant with: the caller does (kitexx identity:).
 func (c *TokenChecker) Check(token string) (Identity, error) {
 	cl, err := parse(c.keys, c.issuer, token, jwt.WithLeeway(CheckLeeway))
 	if err != nil {
@@ -735,7 +782,7 @@ func (c *TokenChecker) Check(token string) (Identity, error) {
 	if err != nil || uid <= 0 {
 		return Identity{}, ErrInvalidToken
 	}
-	return Identity{Realm: cl.Realm, UID: uid, SID: cl.SID, JTI: cl.ID, Exp: cl.ExpiresAt.Time}, nil
+	return Identity{Tenant: cl.Tenant, Realm: cl.Realm, UID: uid, SID: cl.SID, JTI: cl.ID, Exp: cl.ExpiresAt.Time}, nil
 }
 
 // BearerToken extracts the token of an "Authorization: Bearer <token>" value.

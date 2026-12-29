@@ -19,6 +19,7 @@ import (
 	"github.com/devkit-infra/devkit-common/kitexx"
 	"github.com/devkit-infra/devkit-common/metricsx"
 	"github.com/devkit-infra/devkit-common/otelx"
+	"github.com/devkit-infra/devkit-common/tenantx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
 
@@ -41,6 +42,7 @@ import (
 // AuditEntry is one recorded operation.
 type AuditEntry struct {
 	Time       time.Time `json:"time"`
+	Tenant     string    `json:"tenant,omitempty"` // the request's tenant (tenant.mode request), "" otherwise
 	Realm      string    `json:"realm"`
 	UID        int64     `json:"uid"`
 	Action     string    `json:"action"`     // the operation's title from the IDL comment
@@ -162,6 +164,7 @@ func Audit(h *server.Hertz, spec []byte, sink AuditSink) {
 			}
 			e := AuditEntry{
 				Time:       start,
+				Tenant:     tenantx.ID(ctx),
 				Realm:      string(kitexx.Realm(ctx)),
 				Action:     op.title,
 				Method:     string(c.Method()),

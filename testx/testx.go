@@ -103,6 +103,18 @@ type options struct {
 	migrations string
 	models     []any
 	topics     []string
+	perRequest bool
+}
+
+// WithTenantPerRequest builds the Runtime of a deployment that serves several
+// tenants (tenant.mode request): events and delayed tasks are the tenant's of
+// the ctx that published or scheduled them, and handlers run as that tenant.
+// The test names the tenant itself: tenantx.With(ctx, "tenant_a").
+//
+// WithTenantPerRequest 建一个“一套部署服务多个租户”的 Runtime（tenant.mode request）：
+// 事件和延迟任务属于发布、登记它们的 ctx 的租户，handler 以该租户运行。测试自己指定租户：tenantx.With(ctx, "tenant_a")。
+func WithTenantPerRequest() Option {
+	return func(o *options) { o.perRequest = true }
 }
 
 // WithFreshDatabase gives the test a database of its own, created for it and
@@ -205,6 +217,9 @@ func New(t testing.TB, service string, opts ...Option) *Runtime {
 		on := true
 		rt.Config.MySQL.AutoMigrate = &on
 		rt.Config.Kafka.Enabled = true // the framework tables a service would have: outbox and delayed_task
+		if o.perRequest {
+			rt.Config.Tenant.Mode = kitexx.TenantPerRequest
+		}
 		if err := rt.EnsureFrameworkTables(); err != nil {
 			t.Fatalf("testx: framework tables: %v", err)
 		}
@@ -214,6 +229,9 @@ func New(t testing.TB, service string, opts ...Option) *Runtime {
 			}
 		}
 		rt.Delay = delayx.New(rt.DB, delayx.Config{PollInterval: config.Duration(50 * time.Millisecond)}, service)
+		if o.perRequest {
+			rt.Delay.SetTenantPerRequest()
+		}
 	}
 
 	// Kafka
@@ -230,8 +248,14 @@ func New(t testing.TB, service string, opts ...Option) *Runtime {
 	}
 	t.Cleanup(func() { _ = kc.Close() })
 	kc.SetDedupe(rdb)
+	if o.perRequest {
+		kc.SetTenantPerRequest()
+	}
 	rt.Kafka = kc
 	rt.Config.Kafka = kcfg
+	if o.perRequest {
+		rt.Config.Tenant.Mode = kitexx.TenantPerRequest
+	}
 
 	// Centrifugo: an API server that records publishes
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

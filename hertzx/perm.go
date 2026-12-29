@@ -14,6 +14,7 @@ import (
 
 	"github.com/devkit-infra/devkit-common/authx"
 	"github.com/devkit-infra/devkit-common/kitexx"
+	"github.com/devkit-infra/devkit-common/tenantx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
 
@@ -98,7 +99,7 @@ func RequirePermission(h *server.Hertz, load PermissionLoader, opts ...Permissio
 			reject(c, CodeUnauthenticated, "未登录")
 			return
 		}
-		id := authx.Identity{Realm: kitexx.Realm(ctx), UID: uid}
+		id := authx.Identity{Tenant: tenantx.ID(ctx), Realm: kitexx.Realm(ctx), UID: uid}
 		points, err := cache.Points(ctx, id)
 		if err != nil {
 			zlog.Ctx(ctx).Error("load permissions", zlog.Err(err))
@@ -149,7 +150,7 @@ func Spec(h *server.Hertz) []byte {
 
 // Points returns the login's permission points, from the cache or the loader.
 func (c *PermissionCache) Points(ctx context.Context, id authx.Identity) ([]string, error) {
-	key := string(id.Realm) + ":" + itoa(id.UID)
+	key := permKey(id.Tenant, id.Realm, id.UID)
 	c.mu.Lock()
 	e, ok := c.entries[key]
 	c.mu.Unlock()
@@ -166,11 +167,30 @@ func (c *PermissionCache) Points(ctx context.Context, id authx.Identity) ([]stri
 	return points, nil
 }
 
-// Invalidate forgets one login's points (after its roles changed).
+// Invalidate forgets one login's points (after its roles changed). Where
+// requests name their tenant, it forgets that uid of that realm in every
+// tenant: forgetting too much costs one load, and the caller need not know
+// the tenant.
 func (c *PermissionCache) Invalidate(realm authx.Realm, uid int64) {
+	suffix := permKey("", realm, uid)
 	c.mu.Lock()
-	delete(c.entries, string(realm)+":"+itoa(uid))
+	for key := range c.entries {
+		if key == suffix || strings.HasSuffix(key, "|"+suffix) {
+			delete(c.entries, key)
+		}
+	}
 	c.mu.Unlock()
+}
+
+// permKey names a login in the cache. Two tenants number their users
+// independently: without the tenant in the key, uid 7 of one tenant would be
+// given the points of uid 7 of another. A realm has no "|" in its name.
+func permKey(tenant string, realm authx.Realm, uid int64) string {
+	key := string(realm) + ":" + itoa(uid)
+	if tenant == "" {
+		return key
+	}
+	return tenant + "|" + key
 }
 
 // InvalidateAll forgets every login's points (after a role's points changed).

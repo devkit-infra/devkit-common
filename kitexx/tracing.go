@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/devkit-infra/devkit-common/otelx"
+	"github.com/devkit-infra/devkit-common/tenantx"
 )
 
 // ServerTracing starts a server span for every RPC, continuing the trace the
@@ -38,6 +39,9 @@ func ServerTracing() endpoint.Middleware {
 			}
 			if from != "" {
 				attrs = append(attrs, attribute.String("peer.service", from))
+			}
+			if tenant := tenantx.ID(ctx); tenant != "" {
+				attrs = append(attrs, attribute.String("tenant.id", tenant))
 			}
 			ctx, span := otelx.Tracer().Start(ctx, service+"/"+method,
 				trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attrs...))

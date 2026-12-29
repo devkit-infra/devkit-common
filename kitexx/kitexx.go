@@ -39,6 +39,7 @@ import (
 	"github.com/devkit-infra/devkit-common/redisx"
 	"github.com/devkit-infra/devkit-common/s3x"
 	"github.com/devkit-infra/devkit-common/starrocksx"
+	"github.com/devkit-infra/devkit-common/tenantx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
 
@@ -139,6 +140,10 @@ type Config struct {
 	// token (callers: then matches the proven name). mode off / log /
 	// enforce; see svcidentity.go.
 	ServiceIdentity ServiceIdentityConfig `yaml:"service_identity"`
+	// Tenant: whose requests this deployment serves. mode deployment (the
+	// default: one tenant, named by TENANT_CODE) or request (shared compute:
+	// every request names its tenant); see tenant.go.
+	Tenant TenantConfig `yaml:"tenant"`
 	// Report: report.enabled opens the StarRocks report database (a CDC copy
 	// of the business tables, seconds behind) as rt.Report, query only, for
 	// the report service alone (devkit lint, rule report-only).
@@ -225,6 +230,15 @@ func (rt *Runtime) Options() ([]server.Option, error) {
 	if err != nil {
 		return nil, err
 	}
+	tenant, err := TenantCheck(cfg.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Tenant.PerRequest() && cfg.Identity.mode() != IdentityEnforce {
+		// the tenant a call names is a claim of the caller, like the login: only identity: enforce
+		// refuses a user's token that is another tenant's
+		zlog.Warn("tenant.mode request without identity.mode enforce: a call that carries a user's token of another tenant is not refused here", zlog.Str("identity_mode", cfg.Identity.mode()))
+	}
 	opts := []server.Option{
 		// Tags become the instance's Nacos metadata: the IDL generation (idldeps.go).
 		server.WithServerBasicInfo(&rpcinfo.EndpointBasicInfo{ServiceName: cfg.Service.Name, Tags: RegistrationMetadata(nil)}),
@@ -239,6 +253,8 @@ func (rt *Runtime) Options() ([]server.Option, error) {
 		server.WithMiddleware(svcIdentity),
 		// callers.rules: after the log line (a refusal is in it with code 1007), before any work
 		server.WithMiddleware(Callers(cfg.Service.Name, cfg.Callers)),
+		// tenant: with tenant.mode request every call names its tenant; before identity, which checks the login against it
+		server.WithMiddleware(tenant),
 		// identity: the claimed login must match the user token it carries (log first, then enforce)
 		server.WithMiddleware(identity),
 		server.WithMiddleware(ValidationMiddleware()),
@@ -548,6 +564,9 @@ func LoggingMiddleware() endpoint.Middleware {
 			}
 			ctx, traceID := ensureTraceID(ctx)
 			ctx = zlog.CtxWith(ctx, zlog.Str(traceIDField, traceID), zlog.Str("method", method))
+			if tenant := tenantx.ID(ctx); tenant != "" {
+				ctx = zlog.CtxWith(ctx, zlog.Str("tenant", tenant))
+			}
 			if uid, ok := UID(ctx); ok {
 				ctx = zlog.CtxWith(ctx, zlog.Int("uid", uid))
 			}

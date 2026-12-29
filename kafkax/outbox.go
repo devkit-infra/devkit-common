@@ -99,8 +99,12 @@ func backoff(attempts int) time.Duration {
 
 // OutboxRow is one row of the outbox table (OutboxDDL).
 type OutboxRow struct {
-	ID            int64      `gorm:"column:id;primaryKey;autoIncrement"`
-	Service       string     `gorm:"column:service"` // who queued it; its relay sends it
+	ID      int64  `gorm:"column:id;primaryKey;autoIncrement"`
+	Service string `gorm:"column:service"` // who queued it; its relay sends it
+	// Tenant is the tenant of the request that queued the event, with
+	// tenant.mode request; the relay puts it into the envelope. The column is
+	// neither written nor needed otherwise (OutboxTenantColumn).
+	Tenant        string     `gorm:"column:tenant_id"`
 	EventID       string     `gorm:"column:event_id"`
 	Topic         string     `gorm:"column:topic"`
 	Key           string     `gorm:"column:msg_key"`
@@ -122,6 +126,7 @@ func (OutboxRow) TableName() string { return "outbox" }
 const OutboxDDL = `CREATE TABLE IF NOT EXISTS outbox (
   id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   service     VARCHAR(64)  NOT NULL DEFAULT '' COMMENT '写入这一行的服务，只由它的转发器发送（空：加列前的旧行，不再发送）',
+  tenant_id   VARCHAR(63)  NOT NULL DEFAULT '' COMMENT '事件所属租户（tenant.mode request）；一个租户一套部署时为空',
   event_id    CHAR(36)     NOT NULL COMMENT '信封 id，消费者按它去重',
   topic       VARCHAR(128) NOT NULL,
   msg_key     VARCHAR(255) NOT NULL DEFAULT '' COMMENT '分区键（实体 id）',
@@ -147,6 +152,14 @@ const OutboxServiceColumn = `ALTER TABLE outbox
   ADD COLUMN service VARCHAR(64) NOT NULL DEFAULT '' COMMENT '写入这一行的服务，只由它的转发器发送（空：加列前的旧行，不再发送）' AFTER id,
   ADD KEY idx_outbox_service_unsent (service, sent_at, next_attempt_at, id)`
 
+// OutboxTenantColumn adds the tenant column to an outbox table made before
+// it. Only tenant.mode request needs it: there an event is the tenant's of the
+// request that queued it, which the relay, running later and for every
+// tenant, has to be told by the row. EnsureFrameworkTables adds it where auto
+// migrate is on and names it where it is not.
+const OutboxTenantColumn = `ALTER TABLE outbox
+  ADD COLUMN tenant_id VARCHAR(63) NOT NULL DEFAULT '' COMMENT '事件所属租户（tenant.mode request）；一个租户一套部署时为空' AFTER service`
+
 // PublishTx writes the event into the outbox table within tx (a *gorm.DB
 // inside Transaction, or repo.WithTx's handle) so that it is published
 // if and only if the transaction commits. The relay sends it right after.
@@ -164,7 +177,17 @@ func (c *Client) PublishTx(ctx context.Context, tx *gorm.DB, topic, key, eventTy
 	otel.GetTextMapPropagator().Inject(ctx, carrier)
 	now := time.Now()
 	row := &OutboxRow{Service: c.service, EventID: uuid.NewString(), Topic: topic, Key: key, EventType: eventType, Payload: payload, Trace: carrier.Get("traceparent"), CreatedAt: now, NextAttemptAt: now}
-	if err := tx.WithContext(ctx).Create(row).Error; err != nil {
+	insert := tx.WithContext(ctx)
+	if c.perRequest {
+		if row.Tenant, err = c.eventTenant(ctx); err != nil {
+			return fmt.Errorf("kafkax: outbox insert %s: %w", eventType, err)
+		}
+	} else {
+		// One tenant, one deployment: the column is not written, so that a
+		// table from before it needs no change.
+		insert = insert.Omit("tenant_id")
+	}
+	if err := insert.Create(row).Error; err != nil {
 		return fmt.Errorf("kafkax: outbox insert %s: %w", eventType, err)
 	}
 	zlog.Ctx(ctx).Info("event queued", zlog.Str("topic", topic), zlog.Str("type", eventType), zlog.Str("key", key), zlog.Str("event_id", row.EventID))
@@ -467,7 +490,11 @@ func (c *Client) produceRows(ctx context.Context, rows []OutboxRow) []error {
 	recs, at := make([]*kgo.Record, 0, len(rows)), make([]int, 0, len(rows))
 	for i := range rows {
 		row := &rows[i]
-		value, err := json.Marshal(Event{ID: row.EventID, Type: row.EventType, TenantID: c.tenant, Time: row.CreatedAt.UnixMilli(), Data: row.Payload})
+		tenant := c.tenant
+		if c.perRequest {
+			tenant = row.Tenant // of the request that queued it; a row from before the mode has none and is refused by the consumer
+		}
+		value, err := json.Marshal(Event{ID: row.EventID, Type: row.EventType, TenantID: tenant, Time: row.CreatedAt.UnixMilli(), Data: row.Payload})
 		if err != nil {
 			errs[i] = fmt.Errorf("%w: %w", kerr.InvalidRecord, err)
 			continue

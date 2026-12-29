@@ -381,7 +381,15 @@ func (rt *Runtime) openReport() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cli, err := starrocksx.Open(ctx, target, cfg.Report, tenant)
+	var cli *starrocksx.Client
+	var err error
+	if cfg.Tenant.PerRequest() {
+		// every query is filtered by the tenant of its request, not by the deployment's
+		tenant = "(of each request)"
+		cli, err = starrocksx.OpenPerRequest(ctx, target, cfg.Report)
+	} else {
+		cli, err = starrocksx.Open(ctx, target, cfg.Report, tenant)
+	}
 	if err != nil {
 		return err
 	}
@@ -400,6 +408,9 @@ func (rt *Runtime) openDelay() {
 		return
 	}
 	s := delayx.New(rt.DB, cfg.Delay, cfg.Service.Name)
+	if cfg.Tenant.PerRequest() {
+		s.SetTenantPerRequest() // a task is the tenant's of the request that scheduled it
+	}
 	rt.Delay = s
 	rt.OnStart("delayed tasks", func() error {
 		if inTakeover(cfg) {
@@ -436,6 +447,9 @@ func (rt *Runtime) openKafka() error {
 		return err
 	}
 	rt.Kafka = cli
+	if cfg.Tenant.PerRequest() {
+		cli.SetTenantPerRequest() // an event is the tenant's of the request that published it
+	}
 	if rt.Redis != nil && cfg.Kafka.Dedupe.EnabledOrDefault() {
 		cli.SetDedupe(rt.Redis)
 	} else if rt.Redis == nil {

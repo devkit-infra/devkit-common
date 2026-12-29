@@ -48,12 +48,28 @@ func (rt *Runtime) EnsureFrameworkTables() error {
 	m := rt.DB.Migrator()
 	var missing []string
 	outboxColumn := false // an outbox from before the service column
+	// tenant.mode request: the rows say whose they are. Tables from before
+	// the column get it; a deployment that is one tenant's never needs it.
+	var tenantColumns []struct{ name, ddl string }
 	for _, w := range want {
 		if !m.HasTable(w.name) {
 			missing = append(missing, w.name)
-		} else if w.name == "outbox" && !m.HasColumn(&kafkax.OutboxRow{}, "service") {
+			continue
+		}
+		if w.name == "outbox" && !m.HasColumn(&kafkax.OutboxRow{}, "service") {
 			missing = append(missing, "outbox.service")
 			outboxColumn = true
+		}
+		if !cfg.Tenant.PerRequest() {
+			continue
+		}
+		switch {
+		case w.name == "outbox" && !m.HasColumn(&kafkax.OutboxRow{}, "tenant_id"):
+			missing = append(missing, "outbox.tenant_id")
+			tenantColumns = append(tenantColumns, struct{ name, ddl string }{"outbox.tenant_id", kafkax.OutboxTenantColumn})
+		case w.name == "delayed_task" && !m.HasColumn(&delayx.Task{}, "tenant_id"):
+			missing = append(missing, "delayed_task.tenant_id")
+			tenantColumns = append(tenantColumns, struct{ name, ddl string }{"delayed_task.tenant_id", delayx.TenantColumn})
 		}
 	}
 	if len(missing) == 0 {
@@ -74,6 +90,13 @@ func (rt *Runtime) EnsureFrameworkTables() error {
 				return fmt.Errorf("kitexx: add outbox.service: %w", err)
 			}
 			zlog.Info("auto migrate: framework column added", zlog.Str("column", "outbox.service"))
+		}
+		for _, c := range tenantColumns {
+			// shared by the services of the database like the tables: a duplicate column is another one's success
+			if err := rt.DB.WithContext(ctx).Exec(c.ddl).Error; err != nil && !mysqlx.IsCode(err, 1060) {
+				return fmt.Errorf("kitexx: add %s: %w", c.name, err)
+			}
+			zlog.Info("auto migrate: framework column added", zlog.Str("column", c.name))
 		}
 		for _, w := range want {
 			if m.HasTable(w.name) {
