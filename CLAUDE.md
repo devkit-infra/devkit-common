@@ -846,7 +846,14 @@ same way.
   `row.Password` is the access key) and params carry
   `secret_env=...&path_style=...&insecure=...&region=...` (`TargetFromRow`);
   the seed row of dev is shaped that way. Tests use gofakes3 (in-memory
-  S3, including presigned URLs).
+  S3, including presigned URLs). `multipart.go`: optional `PutOption`s on
+  Put / PutBytes / PresignPut and InitMultipart; multipart parts are uploaded
+  directly by the client through PresignUploadPart, and ListParts resumes.
+  `run` refuses `.` and `..` key segments for every operation. `sign.go` and
+  `cdn.go`: `s3.cdn.lines` issues path-prefix HMAC URLs (HLS children inherit
+  the token) or query URLs; the CDN edge or origin must verify them and strip
+  the path token before fetching from S3. `TestSeaweedFS` runs when
+  `S3X_TEST_ENDPOINT` is set.
 - `kitexx/rpcclient.go`: the protections of `ClientOptions` (owner asked
   2026-10-07 why third-party calls had them and internal calls did not):
   `WithRPCTimeout` 3s, `WithConnectTimeout` 1s, `WithFailureRetry` with
