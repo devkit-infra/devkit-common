@@ -35,9 +35,13 @@ import (
 
 // Config is the `kafka:` section of a service configuration.
 type Config struct {
-	Enabled bool   `yaml:"enabled"`
-	Source  string `yaml:"source"` // static (default) or platform (datasource row of kind kafka)
-	Role    string `yaml:"role"`   // tenant (default) or platform
+	Enabled bool `yaml:"enabled"`
+	// Critical makes /readyz fail when Kafka does not answer. Default false:
+	// the readiness response reports Kafka as degraded and the service keeps
+	// taking traffic.
+	Critical bool   `yaml:"critical"`
+	Source   string `yaml:"source"` // static (default) or platform (datasource row of kind kafka)
+	Role     string `yaml:"role"`   // tenant (default) or platform
 
 	// Brokers, Username, Password: the cluster, with source static. Default
 	// broker 127.0.0.1:9092; no username means no SASL.
@@ -489,6 +493,14 @@ func Open(ctx context.Context, t Target, cfg Config, service, tenant string) (*C
 	}
 	c.prod = prod
 	return c, nil
+}
+
+// Ping checks whether a Kafka broker answers, for the readiness probe.
+func (c *Client) Ping(ctx context.Context) error {
+	if c == nil || c.prod == nil {
+		return ErrNotEnabled
+	}
+	return c.prod.Ping(ctx)
 }
 
 func (c *Client) baseOpts() []kgo.Opt {

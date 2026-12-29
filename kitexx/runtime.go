@@ -78,6 +78,7 @@ type Runtime struct {
 	jobs      []jobx.Job
 	providers map[string]*httpx.Client
 	starters  []starter
+	health    *Health
 }
 
 // TenantEnv names the environment variable a deployment sets to say which
@@ -109,6 +110,8 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 		nacosCloseShared()
 	}
 	rt := &Runtime{Config: cfg}
+	rt.health = newHealth(rt)
+	installHealth(rt.health)
 	if edges, err := cfg.Client.EdgeSet(); err == nil && edges.Enabled() {
 		// The release's own verify Job reaches the gateway inside the
 		// deployment, with no CDN in between; it presents the first edge's
@@ -756,10 +759,14 @@ func (rt *Runtime) serveMetrics() {
 		zlog.Warn("metrics not served", zlog.Err(err))
 		return
 	}
-	OnShutdownStage(StageInfra, "metrics", func() error {
+	// The metrics listener serves the probes, so it closes after every other
+	// shutdown hook, tracing included.
+	hooksMu.Lock()
+	hooks = append(hooks, namedHook{stage: StageInfra, name: "metrics", last: true, fn: func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		return shutdown(ctx)
-	})
+	}})
+	hooksMu.Unlock()
 	zlog.Info("metrics on", zlog.Str("addr", addr), zlog.Str("path", "/metrics"))
 }

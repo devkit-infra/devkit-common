@@ -171,7 +171,15 @@ same way.
   unless ignored) into `WaitIDLDepsContext`, `RunJob`, `RunVerify`, and
   `RunDLQ`;
   (3) `shutdown.deregister_wait` is a `*config.Duration` so an explicit `0s`
-  differs from "unset" (default 3s).
+  differs from "unset" (default 3s), and applies with or without Nacos.
+  (4) `kitexx/health.go` holds readiness: `/readyz` is 503 until the server
+  listens and registers, and from the first termination signal. `kitexx.Run`
+  only observes signals alongside Kitex's own handler and unsubscribes after
+  the first one, so Kitex still stops the server and a second Ctrl-C still
+  kills the process. The metrics listener closes after every other shutdown
+  hook; `metricsx` receives the probe handlers through `SetProbeHandlers` and
+  imports no other devkit-common package.
+
 - `nacosx/services.go`: `WatchServices`, the owner's requirement that every service logs who came,
   who went and everything that is alive (name, number of instances). It needs a naming client of
   its own with `UpdateCacheWhenEmpty`: measured against Nacos 2.4.3, the default client is never

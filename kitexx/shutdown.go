@@ -23,10 +23,43 @@ import (
 // normally.
 type delayedRegistry struct {
 	registry.Registry
-	wait time.Duration
+	wait   time.Duration
+	health *Health
+}
+
+// Register announces the instance and marks it ready once Kitex is listening
+// and the registration has succeeded.
+func (d *delayedRegistry) Register(info *registry.Info) error {
+	if err := d.Registry.Register(info); err != nil {
+		return err
+	}
+	if d.health != nil {
+		d.health.MarkReady()
+		d.health.stopIfSignalledDuringStart()
+	}
+	return nil
+}
+
+// stopIfSignalledDuringStart stops the RPC server when a termination signal
+// reached the observer before Kitex subscribed to signals itself. Kitex
+// holds its lock while registering, so the stop runs separately.
+func (h *Health) stopIfSignalledDuringStart() {
+	h.mu.Lock()
+	svr, received := h.rpcServer, h.signalReceived
+	h.mu.Unlock()
+	if svr != nil && received {
+		go func() {
+			if err := svr.Stop(); err != nil {
+				zlog.Error("cannot stop server", zlog.Err(err))
+			}
+		}()
+	}
 }
 
 func (d *delayedRegistry) Deregister(info *registry.Info) error {
+	if d.health != nil {
+		d.health.BeginShutdown()
+	}
 	err := d.Registry.Deregister(info)
 	if d.wait > 0 {
 		zlog.Info("deregistered; still serving while callers refresh their instance lists", zlog.Dur("wait", d.wait))
@@ -64,6 +97,7 @@ type namedHook struct {
 	stage ShutdownStage
 	name  string
 	fn    func() error
+	last  bool // the probe listener closes after all other hooks
 }
 
 // OnShutdown registers cleanup for resources the service owns (NATS, caches,
@@ -91,9 +125,14 @@ func orderedHooks(list []namedHook) []namedHook {
 	out := make([]namedHook, 0, len(list))
 	for stage := StageIngress; stage <= StageInfra; stage++ {
 		for i := len(list) - 1; i >= 0; i-- {
-			if list[i].stage == stage {
+			if list[i].stage == stage && !list[i].last {
 				out = append(out, list[i])
 			}
+		}
+	}
+	for i := len(list) - 1; i >= 0; i-- {
+		if list[i].last {
+			out = append(out, list[i])
 		}
 	}
 	return out
@@ -102,6 +141,11 @@ func orderedHooks(list []namedHook) []namedHook {
 // RunShutdownHooks runs every registered hook in stage order even if an
 // earlier one fails, panics, or hangs past its timeout budget.
 func RunShutdownHooks() {
+	h := currentHealth.Load()
+	if h != nil {
+		h.BeginShutdown()
+		defer h.stopped()
+	}
 	hooksMu.Lock()
 	raw := hooks
 	hooks = nil
@@ -159,14 +203,46 @@ func runOneHook(h namedHook, budget time.Duration) {
 // automatically unregisters the signal handler so a second Ctrl-C terminates
 // the process immediately.
 func SignalContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return signalContext(parent, nil)
+}
+
+// signalContext calls onSignal, when set, before cancelling the context on a
+// termination signal. Cancelling it explicitly does not call onSignal.
+func signalContext(parent context.Context, onSignal func()) (context.Context, context.CancelFunc) {
 	sigs := []os.Signal{syscall.SIGINT, syscall.SIGTERM}
 	if !signal.Ignored(syscall.SIGHUP) {
 		sigs = append(sigs, syscall.SIGHUP)
 	}
-	ctx, stop := signal.NotifyContext(parent, sigs...)
+	if onSignal == nil {
+		ctx, stop := signal.NotifyContext(parent, sigs...)
+		go func() {
+			<-ctx.Done()
+			stop()
+		}()
+		return ctx, stop
+	}
+
+	ctx, cancel := context.WithCancel(parent)
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, sigs...)
 	go func() {
-		<-ctx.Done()
-		stop()
+		defer signal.Stop(ch)
+		select {
+		case <-ch:
+			onSignal()
+			signal.Stop(ch)
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
-	return ctx, stop
+	return ctx, func() {
+		signal.Stop(ch)
+		// A signal delivered just before the handoff must not be lost.
+		select {
+		case <-ch:
+			onSignal()
+		default:
+		}
+		cancel()
+	}
 }

@@ -88,7 +88,7 @@ func (g *guard) handle(ctx context.Context, c *app.RequestContext) {
 	rawPath := string(c.Path())
 	routePath := openapiPath(c)
 	routeKey := string(c.Method()) + " " + routePath
-	if !isFrameworkPath(rawPath) {
+	if !isFrameworkPath(rawPath) && !isProbeRequest(c) {
 		ipKey := rateLimitAddr(c.ClientIP())
 		if r := g.cfg.PerIP(); !r.Off() {
 			if retry := g.over(ctx, "ip:"+ipKey, r); retry > 0 {

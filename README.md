@@ -52,7 +52,8 @@ kitexx.Run(svr, cfg.Config)
 ### What `kitexx` gives a service
 
 - **Graceful stop.** On SIGINT/SIGTERM (and SIGHUP unless ignored) the service
-  leaves Nacos, keeps serving for `shutdown.deregister_wait` (default 3s) so
+  makes `/readyz` return 503, leaves Nacos, keeps serving for
+  `shutdown.deregister_wait` (default 3s, also without Nacos) so
   callers can refresh their instance lists, closes the listener, gives
   in-flight requests up to `shutdown.drain_timeout` (default 15s), and runs
   teardown in stages (ingress listeners → background workers such as Kafka
@@ -1097,6 +1098,72 @@ request field. Authorization (what a principal may do) is not here.
 
 A back-office gateway records who did what: `hertzx.Audit(h, openAPI, sink)` (installed after RequireLogin in app.Setup) produces one `AuditEntry` per audited operation, whatever its outcome: time, realm and uid, the operation's title from the IDL, method, path, permission point, the request body and the response body, each as JSON with secret-looking keys redacted at any depth, arrays included (password, token, key, card, ID numbers, bank accounts...; a form body is redacted the same way, any other body is not recorded, only its size; since v0.82.0 JSON that does not parse is such a body and no longer read as a form: a body that starts with `{`, `[` or `"`, or one of whose keys does not look like a field name, keeps only its size, because a key is never redacted and a broken body's fragments, secrets included, became keys; and the 1001 `msg` of `hertzx.Bind` no longer carries the excerpt of the body the JSON decoder prints after its reason, which went into the answer and from there into the entry) and at most 4 KiB, cut at a character boundary and ended with `hertzx.AuditTruncated`, HTTP status and business code, trace id, client IP, user agent and the device id the client sent (`X-Device-Id`, through the Client middleware), duration. Which operations: `// @audit` on the IDL method always (a login), `// @noaudit` never, otherwise every operation with a permission point that is not a `.view`. Handlers write nothing. The sink decides where entries go; `hertzx.NewAsyncSink(store)` turns a batch store (an RPC to the account service, a table) into a sink that never blocks a request: a queue of 1000, flushed every second or 100 entries, one retry of the batch and then entry by entry (one refused entry does not lose the others; three refusals in a row mean the store is down and drop the rest of the batch at once, reason `store_down`), drops logged and counted in `audit_entries_dropped_total{reason}`; close it with kitexx.OnShutdown so the queue is flushed.
 
+### Liveness and readiness probes
+
+Both the metrics listener (`metrics.enabled: true`) and the HTTP server created
+by `hertzx.New` serve `/healthz` and `/readyz`.
+
+- `/healthz` reports liveness and never contacts external services. It returns
+  200 during startup, while serving and while shutting down, until every
+  shutdown hook has finished.
+- `/readyz` reports readiness. It returns 503 before the server is listening
+  and registered, and from the moment a termination signal arrives. In between,
+  it checks the enabled MySQL, Redis and Kafka concurrently; all checks share
+  a 500ms timeout. A MySQL or Redis failure returns 503.
+- Kafka is checked too, but by default a Kafka failure only marks it
+  `degraded` in the response, and the service stays ready. Set
+  `kafka.critical: true` when the service cannot serve without Kafka: then a
+  Kafka failure returns 503.
+
+The HTTP probes are reserved framework paths and bypass login, rate limiting,
+tenant and client checks. `rt.Health()` exposes the lifecycle state to the HTTP
+adapter. `metricsx.SetProbeHandlers` connects that state to the metrics listener
+without making `metricsx` depend on `kitexx`.
+
+On shutdown, readiness fails before deregistration. The service then keeps
+serving for `shutdown.deregister_wait`, with or without Nacos, and even if deregistration fails. The metrics port
+closes after all other shutdown hooks.
+
+```yaml
+kafka:
+  enabled: true
+  critical: false   # true: /readyz returns 503 when Kafka does not answer
+```
+
+Kubernetes example for an RPC service. An HTTP service can use the same
+configuration, or point the probes at its `service.addr` port:
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 60
+  containers:
+    - name: order
+      ports:
+        - name: metrics
+          containerPort: 9091
+      startupProbe:
+        httpGet:
+          path: /readyz
+          port: metrics
+        periodSeconds: 5
+        timeoutSeconds: 2
+        failureThreshold: 60
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: metrics
+        periodSeconds: 10
+        timeoutSeconds: 2
+        failureThreshold: 3
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: metrics
+        periodSeconds: 2
+        timeoutSeconds: 1
+        failureThreshold: 1
+```
+
 ### Metrics with `metricsx`
 
 ```yaml
@@ -1106,7 +1173,7 @@ metrics:
 ```
 
 Nothing to write: with `metrics.enabled` the framework serves `/metrics`
-(and `/healthz`) on that port, apart from the service's own port so that it
+(and `/healthz`, `/readyz`) on that port, apart from the service's own port so that it
 is never reachable through the ingress, and records
 
 - `rpc_server_requests_total{rpc_service, rpc_method, code}` and
