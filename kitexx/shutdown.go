@@ -94,10 +94,13 @@ var (
 )
 
 type namedHook struct {
-	stage ShutdownStage
-	name  string
-	fn    func() error
-	last  bool // the probe listener closes after all other hooks
+	stage       ShutdownStage
+	name        string
+	fn          func() error
+	fnCtx       func(context.Context) error // receives the time this hook has
+	timeout     func() time.Duration        // desired budget of a context-aware hook
+	last        bool                        // the probe listener closes after all other hooks
+	beforeInfra bool                        // flush buffers before any infrastructure closes
 }
 
 // OnShutdown registers cleanup for resources the service owns (NATS, caches,
@@ -124,8 +127,15 @@ func OnShutdownStage(stage ShutdownStage, name string, fn func() error) {
 func orderedHooks(list []namedHook) []namedHook {
 	out := make([]namedHook, 0, len(list))
 	for stage := StageIngress; stage <= StageInfra; stage++ {
+		if stage == StageInfra {
+			for i := len(list) - 1; i >= 0; i-- {
+				if list[i].stage == stage && list[i].beforeInfra && !list[i].last {
+					out = append(out, list[i])
+				}
+			}
+		}
 		for i := len(list) - 1; i >= 0; i-- {
-			if list[i].stage == stage && !list[i].last {
+			if list[i].stage == stage && !list[i].last && !(stage == StageInfra && list[i].beforeInfra) {
 				out = append(out, list[i])
 			}
 		}
@@ -160,6 +170,17 @@ func RunShutdownHooks() {
 	deadline := time.Now().Add(total)
 	for _, h := range list {
 		budget := perHook
+		if h.timeout != nil && budget > 0 {
+			// A longer configured flush timeout extends this hook, leaving
+			// a fifth of the remaining time for the infrastructure after it.
+			if want := h.timeout(); want > budget {
+				if total > 0 {
+					rem := time.Until(deadline)
+					want = min(want, rem-rem/5)
+				}
+				budget = max(budget, want)
+			}
+		}
 		if total > 0 {
 			if rem := time.Until(deadline); rem < budget {
 				budget = max(rem, time.Second)
@@ -172,6 +193,18 @@ func RunShutdownHooks() {
 func runOneHook(h namedHook, budget time.Duration) {
 	start := time.Now()
 	done := make(chan struct{})
+	fn := h.fn
+	if h.fnCtx != nil {
+		ctx := context.Background()
+		if budget > 0 {
+			// Let the hook return its own error before the outer timer fires.
+			margin := min(200*time.Millisecond, budget/10)
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, budget-margin)
+			defer cancel()
+		}
+		fn = func() error { return h.fnCtx(ctx) }
+	}
 	go func() {
 		defer close(done)
 		defer func() {
@@ -179,7 +212,7 @@ func runOneHook(h namedHook, budget time.Duration) {
 				zlog.Error("shutdown hook panicked", zlog.Str("hook", h.name), zlog.Any("panic", r))
 			}
 		}()
-		if err := h.fn(); err != nil {
+		if err := fn(); err != nil {
 			zlog.Error("shutdown hook failed", zlog.Str("hook", h.name), zlog.Err(err))
 			return
 		}
