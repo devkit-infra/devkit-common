@@ -523,17 +523,29 @@ func (i *Issuer) Refresh(ctx context.Context, refreshToken string) (Tokens, erro
 
 // Logout ends the session the refresh or access token belongs to and
 // blacklists the access token (jti) until it would have expired. Idempotent.
+// Tokens of another tenant than the request's are ignored.
 func (i *Issuer) Logout(ctx context.Context, refreshToken, accessToken string) error {
 	var target refreshRecord
 	haveTarget := false
+	// Where requests name their tenant, a logout ends a session of the
+	// request's tenant, like everything else a request does. A token of
+	// another tenant (or of none, or a tenant's token where requests name
+	// none) is not this request's: it is left alone, session, refresh token
+	// and all, and the answer is the same as for a token nobody knows.
+	tenant := tenantx.ID(ctx)
 
 	if refreshToken != "" {
 		h := hashToken(refreshToken)
 		raw, err := i.rdb.Get(ctx, keyRefresh(h)).Result()
 		switch {
 		case err == nil:
-			if json.Unmarshal([]byte(raw), &target) == nil && target.SID != "" {
-				haveTarget = true
+			var rec refreshRecord
+			known := json.Unmarshal([]byte(raw), &rec) == nil
+			if known && rec.Tenant != tenant {
+				break
+			}
+			if known && rec.SID != "" {
+				target, haveTarget = rec, true
 			}
 			if derr := i.rdb.Del(ctx, keyRefresh(h)).Err(); derr != nil {
 				return fmt.Errorf("authx: delete refresh token: %w", derr)
@@ -544,8 +556,9 @@ func (i *Issuer) Logout(ctx context.Context, refreshToken, accessToken string) e
 			if uerr != nil && !errors.Is(uerr, redis.Nil) {
 				return fmt.Errorf("authx: logout lookup: %w", uerr)
 			}
-			if used != "" && json.Unmarshal([]byte(used), &target) == nil && target.SID != "" {
-				haveTarget = true
+			var rec refreshRecord
+			if used != "" && json.Unmarshal([]byte(used), &rec) == nil && rec.SID != "" && rec.Tenant == tenant {
+				target, haveTarget = rec, true
 			}
 		default:
 			return fmt.Errorf("authx: logout lookup: %w", err)
@@ -556,7 +569,7 @@ func (i *Issuer) Logout(ctx context.Context, refreshToken, accessToken string) e
 	if accessToken != "" {
 		if c, err := parse(i.keys, i.cfg.issuer(), accessToken, jwt.WithoutClaimsValidation()); err == nil {
 			// Verify issuer manually when using WithoutClaimsValidation (so an access token that just expired still names its session).
-			if iss, _ := c.GetIssuer(); iss == i.cfg.issuer() {
+			if iss, _ := c.GetIssuer(); iss == i.cfg.issuer() && c.Tenant == tenant {
 				parsed = c
 				if !haveTarget && c.SID != "" {
 					uid, _ := strconv.ParseInt(c.Subject, 10, 64)
