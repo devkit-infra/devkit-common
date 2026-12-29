@@ -653,6 +653,10 @@ type mysqlResolution struct {
 // that exists but refuses the account is not a reason to fall back: that
 // would split the data between two databases.
 func mysqlTarget(ctx context.Context, cfg Config) (mysqlResolution, error) {
+	return resolveMySQLTarget(ctx, cfg, false)
+}
+
+func resolveMySQLTarget(ctx context.Context, cfg Config, migration bool) (mysqlResolution, error) {
 	switch cfg.MySQL.SourceName() {
 	case mysqlx.SourceStatic:
 		t := cfg.MySQL.Static()
@@ -670,6 +674,9 @@ func mysqlTarget(ctx context.Context, cfg Config) (mysqlResolution, error) {
 		}
 		if missing == "" {
 			return res, nil
+		}
+		if migration {
+			return mysqlResolution{rule: mysqlRuleFallback, domain: res.domain, reason: missing}, nil
 		}
 		zlog.Warn("mysql: the service's own database is not set up yet; using the shared tenant database (source platform)",
 			zlog.Str("want_db", res.target.DB), zlog.Str("want_user", res.target.User), zlog.Str("missing", missing))
