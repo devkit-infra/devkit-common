@@ -917,6 +917,110 @@ credentials are the SeaweedFS admin identity in `app-datasources`
 (S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY); production gets an identity of
 its own with access to that bucket only.
 
+#### Multipart uploads, object headers and ranges
+
+```go
+opts := []s3x.PutOption{
+    s3x.WithCacheControl("public, max-age=31536000, immutable"),
+    s3x.WithContentDisposition(`attachment; filename="video.mp4"`),
+    s3x.WithMetadata(map[string]string{"owner": "42"}),
+}
+err := rt.S3.PutBytes(ctx, "video/42/cover.jpg", data, "image/jpeg", opts...)
+// Put and PresignPut take the same optional arguments.
+// With PutOption values, use PresignPutRequest: it returns the signed headers
+// the client must send. PresignPut returns only the URL.
+upload, err := rt.S3.PresignPutRequest(ctx, "video/42/cover.jpg", "image/jpeg", 5*time.Minute, opts...)
+
+id, err := rt.S3.InitMultipart(ctx, "video/42/file.mp4", "video/mp4", opts...)
+partURL, err := rt.S3.PresignUploadPart(ctx, "video/42/file.mp4", id, 1, 15*time.Minute)
+// The client PUTs the part and keeps the response's ETag.
+// To resume, list the parts already uploaded.
+parts, err := rt.S3.ListParts(ctx, "video/42/file.mp4", id)
+obj, err := rt.S3.CompleteMultipart(ctx, "video/42/file.mp4", id, parts)
+// Or discard an unfinished upload:
+err = rt.S3.AbortMultipart(ctx, "video/42/file.mp4", id)
+
+body, info, err := rt.S3.RangeGet(ctx, "video/42/file.mp4", 0, 1023) // inclusive; end -1 reads to the end
+```
+
+Part numbers are 1 to 10000. On Amazon S3 every part except the last must be
+at least 5 MiB. Store the upload id on the server together with the key and the
+user, and check that record before signing, listing, completing or aborting.
+For browser uploads, the bucket's CORS rules must allow PUT and expose the
+`ETag` header. Configure a bucket lifecycle rule to remove abandoned uploads.
+`AbortMultipart` succeeds when the upload no longer exists. The object returned
+by `CompleteMultipart` contains the key and ETag; use `Stat` for its size.
+
+`Get`, `RangeGet` and `Stat` return the stored headers and metadata. Keys with
+`.` or `..` segments are refused by every operation. SeaweedFS 3.80 does not
+retain `Cache-Control` and `Content-Disposition` set on multipart uploads;
+single uploads retain them.
+
+#### Signed CDN lines
+
+```yaml
+s3:
+  cdn:
+    lines:
+      - name: main
+        base_url: https://cdn.example.com
+        mode: path                 # path (default) or query
+        secret_env: CDN_SIGNING_SECRET
+        weight: 3                  # default 1; 0 disables the line
+        regions: [cn]              # empty: every region
+      - name: backup
+        base_url: https://cdn-backup.example.com
+        mode: query
+        secret_env: CDN_BACKUP_SIGNING_SECRET
+        backup: true
+```
+
+```go
+u, err := rt.S3.SignedURL("video/42/master.m3u8", "cn", 10*time.Minute)
+// u.URL, u.Line
+all, err := rt.S3.SignedURLs("video/42/master.m3u8", "cn", 10*time.Minute) // selected line, then alternatives
+key, err := rt.S3.CDN().Verify(r.URL.RequestURI())                              // at the origin: full key
+```
+
+`s3.cdn` works with both `static` and `platform` sources. Lines serve the
+private bucket; set `public: true` on a line in front of the public bucket and
+use `rt.S3.Public()`. The secret (at least 16 bytes) comes from `secret_env` or
+`secret`. Every line must point to the same bucket: the URL contains the
+service prefix and the key.
+The HMAC signature covers neither the host nor the base path. Primary and
+backup lines that serve the same content may share a secret; lines that serve
+different content must use different secrets.
+
+`CDN.Sign` returns the first successful URL of `CDN.SignAll`, trying the next
+eligible line when a line cannot sign the request.
+
+Lines that name the requested region are preferred over lines without regions.
+Among them the service chooses a primary line by weight. Backup lines are used
+when no primary line is available. The server does not probe CDN health;
+`SignedURLs` gives the client alternatives for failover.
+
+A path-signed URL is
+`<base_url>/_signed/<expires>.<depth>.<hmac>/<prefix>/<directory>/<file>`.
+It authorizes the directory containing the object, so relative HLS playlists
+and segments inherit the token. `s3x.WithDirectory("video/42")` chooses an
+ancestor directory. Path signing refuses to authorize the whole service prefix;
+use query signing for an object directly under it. A query-signed URL
+authorizes exactly one object.
+
+The CDN edge or the origin must verify the signature before serving content,
+and the edge must remove `/_signed/<token>` when fetching from the origin.
+`s3x.VerifyPathSignature` and `s3x.VerifyQuerySignature` verify with an
+`s3x.HMACConfig`. The HMAC-SHA256 input is the sequence
+`devkit-s3x-v1`, mode (`path` or `query`), service prefix, scope, expiry, each
+encoded as `<byte length>:<value>`; the scope is the full directory without a
+trailing slash for path signing and the full object key for query signing, and
+the expiry is Unix seconds. Verification refuses query parameters that are not
+part of the signature. Path signatures refuse every query parameter by default;
+`s3x.HMACConfig.AllowedPathQuery` lists harmless parameter names to accept.
+Configure the CDN not to serve cached private
+content before verifying the token. For a provider's own scheme, implement
+`s3x.LineSigner` and call `rt.S3.SignWith`, or build `s3x.NewCDN`.
+
 ### External APIs with `httpx`
 
 ```yaml

@@ -593,6 +593,91 @@ resp.AvatarUrl = pub.URL(row.AvatarKey)                                  // "htt
 dev 的凭证是 SeaweedFS 的 admin 身份，放在 `app-datasources`（S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY）；正式环境给业务
 单独建一个只能访问这个桶的身份。
 
+#### 分片上传、对象响应头与区间读取
+
+```go
+opts := []s3x.PutOption{
+    s3x.WithCacheControl("public, max-age=31536000, immutable"),
+    s3x.WithContentDisposition(`attachment; filename="video.mp4"`),
+    s3x.WithMetadata(map[string]string{"owner": "42"}),
+}
+err := rt.S3.PutBytes(ctx, "video/42/cover.jpg", data, "image/jpeg", opts...)
+// Put 和 PresignPut 接受相同的可选参数。
+// 传入 PutOption 时请使用 PresignPutRequest：它会返回客户端必须发送的签名请求头。
+// PresignPut 只返回 URL。
+upload, err := rt.S3.PresignPutRequest(ctx, "video/42/cover.jpg", "image/jpeg", 5*time.Minute, opts...)
+
+id, err := rt.S3.InitMultipart(ctx, "video/42/file.mp4", "video/mp4", opts...)
+partURL, err := rt.S3.PresignUploadPart(ctx, "video/42/file.mp4", id, 1, 15*time.Minute)
+// 客户端 PUT 分片并保存响应中的 ETag。
+// 断点续传时，列出已经上传的分片。
+parts, err := rt.S3.ListParts(ctx, "video/42/file.mp4", id)
+obj, err := rt.S3.CompleteMultipart(ctx, "video/42/file.mp4", id, parts)
+// 或者放弃未完成的上传：
+err = rt.S3.AbortMultipart(ctx, "video/42/file.mp4", id)
+
+body, info, err := rt.S3.RangeGet(ctx, "video/42/file.mp4", 0, 1023) // 包含首尾；end 为 -1 时读到末尾
+```
+
+分片编号为 1 到 10000。在 Amazon S3 上，除最后一个分片外，每个分片至少 5 MiB。
+服务端要保存上传 id 以及对应的 key 和用户，在签发分片链接、列出分片、完成或放弃上传前核对这条记录。
+浏览器直传时，桶的 CORS 规则要允许 PUT 并暴露 `ETag` 响应头。建议配置桶的生命周期规则，清理废弃的分片上传。
+上传已不存在时，`AbortMultipart` 也返回成功。`CompleteMultipart` 返回的对象包含 key 和 ETag；大小用 `Stat` 获取。
+
+`Get`、`RangeGet` 和 `Stat` 会返回保存的响应头和元数据。所有操作都会拒绝含有
+`.` 或 `..` 路径段的 key。SeaweedFS 3.80 不会保留分片上传时设置的
+`Cache-Control` 和 `Content-Disposition`；单次上传会保留。
+
+#### CDN 签名线路
+
+```yaml
+s3:
+  cdn:
+    lines:
+      - name: main
+        base_url: https://cdn.example.com
+        mode: path                 # path（默认）或 query
+        secret_env: CDN_SIGNING_SECRET
+        weight: 3                  # 默认 1；0 表示停用
+        regions: [cn]              # 留空：所有地域
+      - name: backup
+        base_url: https://cdn-backup.example.com
+        mode: query
+        secret_env: CDN_BACKUP_SIGNING_SECRET
+        backup: true
+```
+
+```go
+u, err := rt.S3.SignedURL("video/42/master.m3u8", "cn", 10*time.Minute)
+// u.URL, u.Line
+all, err := rt.S3.SignedURLs("video/42/master.m3u8", "cn", 10*time.Minute) // 选中的线路，然后是备选线路
+key, err := rt.S3.CDN().Verify(r.URL.RequestURI())                              // 源站校验：返回完整 key
+```
+
+`s3.cdn` 同时适用于 `static` 和 `platform` 两种来源。线路默认对应私密桶；公开桶前面的线路设置
+`public: true`，并通过 `rt.S3.Public()` 使用。密钥（至少 16 字节）来自 `secret_env` 或 `secret`。
+同一组线路必须指向同一个桶：URL 中包含服务前缀和 key。
+HMAC 签名不包含主机名和基础路径。提供相同内容的主线路和备用线路可以共用密钥；提供不同内容的线路必须使用不同的密钥。
+
+`CDN.Sign` 返回 `CDN.SignAll` 中第一个成功的 URL；某条线路无法签名时会尝试下一条可用线路。
+
+明确指定了请求地域的线路优先于未指定地域的线路。服务在这些线路中按权重选择主线路。
+没有可用主线路时使用备用线路。服务端不探测 CDN 健康状态；`SignedURLs` 为客户端提供切换用的备选地址。
+
+路径签名 URL 的格式是
+`<base_url>/_signed/<expires>.<depth>.<hmac>/<prefix>/<directory>/<file>`。
+它授权对象所在的目录，因此相对路径的 HLS 子清单和分片会继承令牌。
+`s3x.WithDirectory("video/42")` 可以指定上级目录。路径签名不会授权整个服务前缀；
+直接位于服务前缀下的对象请使用 Query 签名。Query 签名的 URL 只授权一个对象。
+
+CDN 边缘或源站必须先校验签名再返回内容，边缘回源时要去掉 `/_signed/<token>`。
+`s3x.VerifyPathSignature` 和 `s3x.VerifyQuerySignature` 使用 `s3x.HMACConfig` 校验。
+HMAC-SHA256 的输入依次为 `devkit-s3x-v1`、模式（`path` 或 `query`）、服务前缀、授权范围、过期时间，
+每一项编码为 `<字节长度>:<值>`；路径签名的授权范围是不带末尾斜杠的完整目录，Query 签名的授权范围是完整对象 key，
+过期时间是 Unix 秒。校验会拒绝不属于签名的 Query 参数。路径签名默认拒绝所有 Query 参数；
+`s3x.HMACConfig.AllowedPathQuery` 可列出允许的无害参数名。CDN 必须在返回缓存的私密内容之前校验令牌。
+要使用 CDN 厂商自己的签名方式，实现 `s3x.LineSigner` 并调用 `rt.S3.SignWith`，或者构建 `s3x.NewCDN`。
+
 ### 用 `httpx` 调外部接口
 
 ```yaml
