@@ -1237,6 +1237,42 @@ context、panic 变成一次失败。每次启动都校验清单（名字符合 
 函数的规矩：幂等且可续跑（一次运行可能被重试），分块处理、每块提交，块之间看 `ctx.Err()`，不要相信"上次运行时间"，
 水位从数据里读。
 
+#### 权限巡检与账本对账
+
+`jobx.PermissionAudit` 使用服务自己的 MySQL 主库连接检查跨库隔离。
+`DB` 只在任务运行时调用：
+
+```go
+audit := jobx.PermissionAudit{
+    DB: func(context.Context) (*sql.DB, error) {
+        if rt.DB == nil {
+            return nil, errors.New("MySQL is disabled")
+        }
+        return rt.DB.DB()
+    },
+    Targets: []jobx.DatabaseTable{{Database: "shop_other", Table: "items"}},
+}
+jobs = append(jobs, audit.Job())
+```
+
+只有 MySQL 错误 1044、1142 和 1143 算作成功。
+读取成功（包括空表）、表不存在、网络错误以及目标列表为空，都会使任务失败。
+可选的 `Alert` 回调会收到巡检错误。
+服务模板会巡检主库；当 `rt.ReadDB` 是独立从库时，也会巡检该从库。
+共享同一个连接时只巡检一次。
+
+`jobx.Reconciliation` 对同一个左闭右开的时间窗口调用 `Ledger` 和 `External`，
+默认核对上一个完整的 UTC 日。记录按 `ID`、整数 `Amount` 和 `Currency` 匹配。
+可选的 `Accounts` 回调会比较账户余额与流水汇总。
+发现差异时会调用必需的 `Alert` 回调，并返回 `ErrReconciliationMismatch`。
+`Reconciliation.Job()` 返回每日执行的任务。
+`ID` 或 `Currency` 为空的记录会报告为 `invalid_entry`，并且不参与匹配，
+因此不会对同一 ID 产生额外的缺失、重复或不匹配报告。
+这些记录仍会触发 `Alert`，并使任务失败。
+请使用同一个只读 `REPEATABLE READ` 事务，从同一快照读取账户余额和流水汇总，
+参见模板中的 `readAccountSnapshot`。
+两个任务都只读取数据；服务模板在 `app/audit_jobs.go` 中提供了默认关闭的示例。
+
 ### 用 `zlog` 打日志
 
 ```go

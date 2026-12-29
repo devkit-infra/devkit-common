@@ -1848,6 +1848,43 @@ Rules for the function: idempotent and resumable (a run can be retried), work
 in chunks and commit each, check `ctx.Err()` between chunks, and never trust
 "last run time": read the watermark from the data.
 
+#### Permission audit and ledger reconciliation
+
+`jobx.PermissionAudit` checks cross-database isolation using the service's own
+primary MySQL connection. `DB` is called only when the job runs:
+
+```go
+audit := jobx.PermissionAudit{
+    DB: func(context.Context) (*sql.DB, error) {
+        if rt.DB == nil {
+            return nil, errors.New("MySQL is disabled")
+        }
+        return rt.DB.DB()
+    },
+    Targets: []jobx.DatabaseTable{{Database: "shop_other", Table: "items"}},
+}
+jobs = append(jobs, audit.Job())
+```
+
+Only MySQL errors 1044, 1142 and 1143 pass. Successful reads (including empty
+tables), missing tables, network errors and an empty target list fail.
+The optional `Alert` callback receives the audit error.
+The service templates run the audit on the primary and, when `rt.ReadDB` is an
+independent replica, on that replica as well. A shared connection is audited once.
+
+`jobx.Reconciliation` calls `Ledger` and `External` for the same half-open time
+window, by default the previous complete UTC day. Entries match by `ID`, integer
+`Amount` and `Currency`. The optional `Accounts` callback checks account balances
+against ledger sums. Discrepancies call the required `Alert` callback and return
+`ErrReconciliationMismatch`. `Reconciliation.Job()` returns the daily job.
+Entries with an empty `ID` or `Currency` are reported as `invalid_entry` and
+excluded from matching, so they do not cause additional missing, duplicate or
+mismatch reports for the same ID. They still trigger `Alert` and fail the job.
+Use one read-only `REPEATABLE READ` transaction to read account balances and
+ledger sums from the same snapshot, as in `readAccountSnapshot` in the templates.
+Both jobs are read-only; the service templates include disabled examples in
+`app/audit_jobs.go`.
+
 ### Logging with `zlog`
 
 ```go
