@@ -41,6 +41,7 @@ import (
 
 	"github.com/devkit-infra/devkit-common/config"
 	"github.com/devkit-infra/devkit-common/metricsx"
+	"github.com/devkit-infra/devkit-common/tenantx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
 
@@ -121,16 +122,35 @@ type Client struct {
 	timeout time.Duration
 	maxRows int
 	dbName  string
+	// perRequest: `:tenant` is the tenant of the query's ctx (tenant.mode request).
+	perRequest bool
 }
 
 // Open connects (MySQL protocol), pings, and returns the handle bound to
 // tenant: what `:tenant` becomes in every query.
 func Open(ctx context.Context, t Target, cfg Config, tenant string) (*Client, error) {
-	if t.Addr == "" || t.DB == "" || t.User == "" {
-		return nil, fmt.Errorf("starrocksx: target is incomplete: addr=%q db=%q user=%q", t.Addr, t.DB, t.User)
-	}
 	if tenant == "" {
 		return nil, errors.New("starrocksx: the tenant is required (TENANT_CODE): every report query is filtered by it")
+	}
+	return open(ctx, t, cfg, tenant)
+}
+
+// OpenPerRequest is Open for a deployment that serves several tenants
+// (tenant.mode request): the handle is bound to no tenant, `:tenant` is the
+// tenant of each query's ctx (tenantx.ID), and a query whose ctx names none
+// is refused (ErrNoRequestTenant).
+func OpenPerRequest(ctx context.Context, t Target, cfg Config) (*Client, error) {
+	c, err := open(ctx, t, cfg, "")
+	if err != nil {
+		return nil, err
+	}
+	c.perRequest = true
+	return c, nil
+}
+
+func open(ctx context.Context, t Target, cfg Config, tenant string) (*Client, error) {
+	if t.Addr == "" || t.DB == "" || t.User == "" {
+		return nil, fmt.Errorf("starrocksx: target is incomplete: addr=%q db=%q user=%q", t.Addr, t.DB, t.User)
 	}
 	mc := gomysql.NewConfig()
 	mc.User, mc.Passwd, mc.Net, mc.Addr, mc.DBName = t.User, t.Password, "tcp", t.Addr, t.DB
@@ -161,8 +181,26 @@ func Open(ctx context.Context, t Target, cfg Config, tenant string) (*Client, er
 // Close closes the pool.
 func (c *Client) Close() error { return c.db.Close() }
 
-// Tenant is the value `:tenant` stands for.
+// Tenant is the value `:tenant` stands for in a deployment that is one
+// tenant's; "" for a handle of OpenPerRequest, where it is the tenant of each
+// query's ctx.
 func (c *Client) Tenant() string { return c.tenant }
+
+// ErrNoRequestTenant: every request names its tenant (tenant.mode request)
+// and this query's ctx names none: a report for nobody would be a report over
+// everybody.
+var ErrNoRequestTenant = errors.New("starrocksx: no tenant: with tenant.mode request `:tenant` is the tenant of the request (tenantx.With)")
+
+// tenantOf is what `:tenant` becomes for a query made with ctx.
+func (c *Client) tenantOf(ctx context.Context) (string, error) {
+	if !c.perRequest {
+		return c.tenant, nil
+	}
+	if id := tenantx.ID(ctx); id != "" {
+		return id, nil
+	}
+	return "", ErrNoRequestTenant
+}
 
 // ErrNoTenant: the query does not name the tenant.
 var ErrNoTenant = errors.New("starrocksx: the query has no `tenant_id = :tenant`: every report query is filtered by the tenant")
@@ -193,6 +231,11 @@ type sqlToken struct {
 // `:tenant` outside strings and comments into `?` with the deployment's tenant
 // inserted at the matching argument position.
 func (c *Client) prepare(query string, args []any) (string, []any, error) {
+	return c.prepareFor(c.tenant, query, args)
+}
+
+// prepareFor is prepare with the tenant `:tenant` stands for.
+func (c *Client) prepareFor(tenant, query string, args []any) (string, []any, error) {
 	var sb strings.Builder
 	sb.Grow(len(query))
 	out := make([]any, 0, len(args)+2)
@@ -296,7 +339,7 @@ func (c *Client) prepare(query string, args []any) (string, []any, error) {
 
 		if ch == ':' {
 			if strings.HasPrefix(query[i:], ":tenant") && (i+7 == len(query) || !isWord(query[i+7])) && (i == 0 || query[i-1] != ':') {
-				out = append(out, c.tenant)
+				out = append(out, tenant)
 				tenants++
 				sb.WriteByte('?')
 				i += 7
@@ -444,7 +487,11 @@ func (c *Client) Query(ctx context.Context, dest any, query string, args ...any)
 	if rv.Kind() != reflect.Pointer || rv.Elem().Kind() != reflect.Slice {
 		return errors.New("starrocksx: Query scans into a pointer to a slice")
 	}
-	q, a, err := c.prepare(query, args)
+	tenant, err := c.tenantOf(ctx)
+	if err != nil {
+		return err
+	}
+	q, a, err := c.prepareFor(tenant, query, args)
 	if err != nil {
 		return err
 	}

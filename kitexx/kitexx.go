@@ -234,6 +234,11 @@ func (rt *Runtime) Options() ([]server.Option, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.Tenant.PerRequest() && cfg.Identity.mode() != IdentityEnforce {
+		// the tenant a call names is a claim of the caller, like the login: only identity: enforce
+		// refuses a user's token that is another tenant's
+		zlog.Warn("tenant.mode request without identity.mode enforce: a call that carries a user's token of another tenant is not refused here", zlog.Str("identity_mode", cfg.Identity.mode()))
+	}
 	opts := []server.Option{
 		// Tags become the instance's Nacos metadata: the IDL generation (idldeps.go).
 		server.WithServerBasicInfo(&rpcinfo.EndpointBasicInfo{ServiceName: cfg.Service.Name, Tags: RegistrationMetadata(nil)}),
