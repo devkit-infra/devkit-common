@@ -169,8 +169,8 @@ func TestCDNSelection(t *testing.T) {
 		t.Errorf("weighted distribution: %v", counts)
 	}
 	got := cdn.ordered("cn")
-	if got[0].Name != "cn" || got[1].Name != "backup" || len(got) != 4 {
-		t.Errorf("regional order: %+v", got)
+	if len(got) != 4 || got[0].Name != "cn" || got[3].Name != "backup" {
+		t.Errorf("regional order (primarySpecific -> primaryGlobal -> backup): %+v", got)
 	}
 
 	only, err := NewCDN(
@@ -187,7 +187,8 @@ func TestCDNSelection(t *testing.T) {
 		t.Error("signed without an eligible line")
 	}
 
-	c := &Client{prefix: "svc", cdn: cdn}
+	c := &Client{prefix: "svc"}
+	c.SetCDN(cdn)
 	u, err := c.SignedURL("video/a.m3u8", "cn", time.Minute)
 	if err != nil || u.Line != "cn" || u.URL != "https://custom.example.com/svc/video/a.m3u8" {
 		t.Fatalf("custom signer: %+v %v", u, err)

@@ -44,7 +44,11 @@ func (rt *Runtime) EnsureFrameworkTables() error {
 		want = append(want, struct{ name, ddl string }{"outbox", ddl})
 	}
 	if cfg.Delay.EnabledOrDefault() {
-		want = append(want, struct{ name, ddl string }{"delayed_task", delayx.DDL})
+		ddl := delayx.DDL
+		if cfg.Tenant.Dynamic {
+			ddl = delayx.DynamicDDL()
+		}
+		want = append(want, struct{ name, ddl string }{"delayed_task", ddl})
 	}
 	if len(want) == 0 {
 		return nil
@@ -53,6 +57,7 @@ func (rt *Runtime) EnsureFrameworkTables() error {
 	var missing []string
 	outboxColumn := false // an outbox from before the service column
 	tenantColumn := false
+	delayTenantColumn := false
 	for _, w := range want {
 		if !m.HasTable(w.name) {
 			missing = append(missing, w.name)
@@ -64,6 +69,11 @@ func (rt *Runtime) EnsureFrameworkTables() error {
 			if cfg.Tenant.Dynamic && !m.HasColumn(&kafkax.OutboxRow{}, "tenant_id") {
 				missing = append(missing, "outbox.tenant_id")
 				tenantColumn = true
+			}
+		} else if w.name == "delayed_task" {
+			if cfg.Tenant.Dynamic && !m.HasColumn(&delayx.Task{}, "tenant_id") {
+				missing = append(missing, "delayed_task.tenant_id")
+				delayTenantColumn = true
 			}
 		}
 	}
@@ -91,6 +101,12 @@ func (rt *Runtime) EnsureFrameworkTables() error {
 				return fmt.Errorf("kitexx: add outbox.tenant_id: %w", err)
 			}
 			zlog.Info("auto migrate: framework column added", zlog.Str("column", "outbox.tenant_id"))
+		}
+		if delayTenantColumn && !m.HasColumn(&delayx.Task{}, "tenant_id") {
+			if err := rt.DB.WithContext(ctx).Exec(delayx.TenantColumn).Error; err != nil && !mysqlx.IsCode(err, 1060, 1061) {
+				return fmt.Errorf("kitexx: add delayed_task.tenant_id: %w", err)
+			}
+			zlog.Info("auto migrate: framework column added", zlog.Str("column", "delayed_task.tenant_id"))
 		}
 		for _, w := range want {
 			if m.HasTable(w.name) {

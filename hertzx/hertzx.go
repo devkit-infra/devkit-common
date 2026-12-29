@@ -15,9 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -101,13 +103,16 @@ func New(rt *kitexx.Runtime, opts ...hconfig.Option) (*server.Hertz, error) {
 		if err := kitexx.CheckTenantRuntime(rt); err != nil {
 			return nil, err
 		}
+		if len(cfg.Tenant.EdgeRoutes) > 0 && !edges.Enabled() {
+			return nil, errors.New("hertzx: tenant.edge_routes requires client.edges to be configured")
+		}
 		// Before CORS: an unknown domain is refused whatever the method.
-		h.Use(Tenant(rt))
+		h.Use(tenantMiddleware(rt, trusted, edges))
 	}
 	// CORS first: a preflight is answered before the login check sees it.
 	if cfg.CORS.Enabled {
-		h.Use(CORS(cfg.CORS))
-		zlog.Info("cors on", zlog.Any("allowed_origins", cfg.CORS.AllowedOrigins))
+		h.Use(corsMiddleware(cfg.CORS, rt))
+		zlog.Info("cors on", zlog.Any("allowed_origins", cfg.CORS.AllowedOrigins), zlog.Bool("allow_tenant_domains", cfg.CORS.AllowTenantDomains))
 	}
 	h.Use(Tracing(), DevTag(cfg.DevRoute), Metrics(), RequestLog(), Recovery())
 	// The edges after the request log (a refusal is a record) and before
@@ -140,8 +145,11 @@ func New(rt *kitexx.Runtime, opts ...hconfig.Option) (*server.Hertz, error) {
 // not in the list is refused with 403 (requests without an Origin header,
 // such as curl or a mobile app, are not affected).
 func CORS(cfg kitexx.CORSConfig) app.HandlerFunc {
-	return cors.New(cors.Config{
-		AllowOrigins: cfg.AllowedOrigins,
+	return corsMiddleware(cfg, nil)
+}
+
+func corsMiddleware(cfg kitexx.CORSConfig, rt *kitexx.Runtime) app.HandlerFunc {
+	cc := cors.Config{
 		AllowMethods: []string{"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"},
 		// the client's device headers (Client middleware, v0.56.0) are custom headers: a browser
 		// front end sends them only when the preflight lists them (found on 2026-10-19: web-admin
@@ -150,7 +158,30 @@ func CORS(cfg kitexx.CORSConfig) app.HandlerFunc {
 		ExposeHeaders:    []string{"x-trace-id"},
 		AllowCredentials: false,
 		MaxAge:           12 * time.Hour,
-	})
+	}
+	if cfg.AllowTenantDomains && rt != nil && rt.Config.Tenant.Dynamic {
+		allowed := slices.Clone(cfg.AllowedOrigins)
+		cc.AllowOriginFunc = func(origin string) bool {
+			if slices.Contains(allowed, origin) {
+				return true
+			}
+			return isAllowedTenantOrigin(rt, origin)
+		}
+	} else {
+		cc.AllowOrigins = cfg.AllowedOrigins
+	}
+	return cors.New(cc)
+}
+
+func isAllowedTenantOrigin(rt *kitexx.Runtime, origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return false
+	}
+	return rt.IsAllowedOriginHost(u.Host)
 }
 
 // Serve starts any registered Runtime starters and Kafka consumers (outside

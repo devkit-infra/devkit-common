@@ -53,15 +53,41 @@ func (rt *Runtime) tenantCheck() (endpoint.Middleware, error) {
 				zlog.Ctx(ctx).Warn("tenant check refused the call", zlog.Str("result", reason))
 				return BizError(ctx, kerrors.NewBizStatusError(code, reason))
 			}
-			if len(m.Load().Domains) == 0 {
-				return deny(CodeTenantUnavailable, "租户配置暂不可用")
-			}
 			tenant := tenantx.Get(ctx)
 			token := Token(ctx)
 			uid, hasUID := metainfo.GetPersistentValue(ctx, UIDKey)
 			realm, hasRealm := metainfo.GetPersistentValue(ctx, RealmKey)
 			session, hasSID := metainfo.GetPersistentValue(ctx, SIDKey)
 			authenticated := token != "" || hasUID || hasRealm || hasSID
+
+			// Platform admin tenant path does not depend on consumer brand domains,
+			// and only permits authenticated RealmAdmin requests.
+			if m.IsAdminTenant(tenant) {
+				if !authenticated || realm != string(authx.RealmAdmin) {
+					return deny(CodeForbidden, "未知租户")
+				}
+				if token == "" {
+					return deny(CodeUnauthenticated, "登录已过期，请重新登录")
+				}
+				id, err := checker.Check(token)
+				if err != nil {
+					return deny(CodeUnauthenticated, "登录已过期，请重新登录")
+				}
+				if id.Realm != authx.RealmAdmin {
+					return deny(CodeForbidden, "未知租户")
+				}
+				if authx.CheckTenant(tenant, id.TenantID) != nil {
+					return deny(CodeUnauthenticated, "租户与登录信息不匹配")
+				}
+				if strconv.FormatInt(id.UID, 10) != uid || string(id.Realm) != realm || id.SID != session {
+					return deny(CodeUnauthenticated, "登录已过期，请重新登录")
+				}
+				return next(ctx, req, resp)
+			}
+
+			if len(m.Load().Domains) == 0 {
+				return deny(CodeTenantUnavailable, "租户配置暂不可用")
+			}
 
 			if authenticated {
 				if tenant == "" {
@@ -109,7 +135,7 @@ func clientTenantCheck() endpoint.Middleware {
 	return func(next endpoint.Endpoint) endpoint.Endpoint {
 		return func(ctx context.Context, req, resp any) error {
 			if m := tenantx.Current(); m != nil {
-				if id := tenantx.Get(ctx); id != "" {
+				if id := tenantx.Get(ctx); id != "" && !m.IsAdminTenant(id) {
 					if err := m.Check(id); err != nil {
 						return fmt.Errorf("kitexx: tenant %q: %w", id, err)
 					}

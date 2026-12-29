@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -180,7 +181,7 @@ type Client struct {
 	timeout time.Duration
 	public  *Client // the public bucket, nil without one
 	baseURL string  // the public bucket's URL base ("" on the private bucket)
-	cdn     *CDN
+	cdn     atomic.Pointer[CDN]
 }
 
 // Object is what Stat and Get say about an object.
@@ -251,7 +252,7 @@ func Open(ctx context.Context, t Target, cfg Config, service string) (*Client, e
 		if publicCDN != nil && t.PublicBucket == "" {
 			return nil, fmt.Errorf("s3x: s3.cdn has public lines but no public bucket")
 		}
-		c.cdn = privateCDN
+		c.cdn.Store(privateCDN)
 	}
 	hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -273,7 +274,9 @@ func Open(ctx context.Context, t Target, cfg Config, service string) (*Client, e
 		if err := checkBucket(hctx, api, t.PublicBucket, prefix); err != nil {
 			return nil, fmt.Errorf("s3x: public bucket %q at %s: %w (does it exist, and may the keys list %s/?)", t.PublicBucket, t.Endpoint, err, prefix)
 		}
-		c.public = &Client{api: api, presign: presign, bucket: t.PublicBucket, prefix: prefix, timeout: timeout, baseURL: base, cdn: publicCDN}
+		pub := &Client{api: api, presign: presign, bucket: t.PublicBucket, prefix: prefix, timeout: timeout, baseURL: base}
+		pub.cdn.Store(publicCDN)
+		c.public = pub
 	}
 	return c, nil
 }

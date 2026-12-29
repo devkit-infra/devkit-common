@@ -57,7 +57,7 @@ func fast(long int) Config {
 func row(t *testing.T, db *gorm.DB, id int64) Task {
 	t.Helper()
 	var r Task
-	if err := db.First(&r, id).Error; err != nil {
+	if err := db.Omit("TenantID").First(&r, id).Error; err != nil {
 		t.Fatal(err)
 	}
 	return r
@@ -407,7 +407,7 @@ func TestAbortTxRollbackAndReclaimedClaimCause(t *testing.T) {
 	// A task abandoned max_attempts times becomes failed instead of looping forever.
 	stale := time.Now().UTC().Add(-time.Hour)
 	poison := Task{Kind: "reclaim.run", Key: "POISON", RunAt: stale, Payload: []byte(`{}`), Status: StatusRunning, Attempts: 2, LockedAt: &stale}
-	if err := db.Create(&poison).Error; err != nil {
+	if err := db.Omit("TenantID").Create(&poison).Error; err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.RunOnce(ctx); err != nil {

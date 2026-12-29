@@ -27,6 +27,10 @@ const Key = "TENANT_ID"
 // DataID is the Nacos configuration of deployed environments.
 const DataID = "tenant-domains.yaml"
 
+// DefaultAdminTenant is the default platform tenant ID used by admin gateways
+// and admin authentication when tenant.admin_tenant is not set.
+const DefaultAdminTenant = "platform"
+
 var (
 	ErrEmpty       = errors.New("tenant domains are missing or empty")
 	ErrUnavailable = errors.New("tenant domains are unavailable")
@@ -45,17 +49,50 @@ type Snapshot struct {
 }
 
 type Manager struct {
-	mu       sync.Mutex
-	snapshot atomic.Pointer[Snapshot]
-	closed   bool
+	mu          sync.Mutex
+	snapshot    atomic.Pointer[Snapshot]
+	adminTenant string
+	closed      bool
 }
 
 var current atomic.Pointer[Manager]
 
 func NewManager(s *Snapshot) *Manager {
-	m := &Manager{}
+	m := &Manager{adminTenant: DefaultAdminTenant}
 	m.snapshot.Store(s)
 	return m
+}
+
+func (m *Manager) SetAdminTenant(id string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if id == "" {
+		m.adminTenant = DefaultAdminTenant
+	} else {
+		m.adminTenant = id
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) AdminTenant() string {
+	if m == nil {
+		return DefaultAdminTenant
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.adminTenant == "" {
+		return DefaultAdminTenant
+	}
+	return m.adminTenant
+}
+
+func (m *Manager) IsAdminTenant(id string) bool {
+	if m == nil || id == "" {
+		return false
+	}
+	return id == m.AdminTenant()
 }
 
 func Current() *Manager    { return current.Load() }
@@ -74,7 +111,8 @@ func (m *Manager) Load() *Snapshot {
 }
 
 // Apply replaces the snapshot with a validated one. An empty configuration
-// clears it; a malformed one leaves the previous snapshot.
+// clears it; a malformed one or one colliding with admin_tenant leaves the
+// previous snapshot.
 func (m *Manager) Apply(s *Snapshot, err error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -87,6 +125,13 @@ func (m *Manager) Apply(s *Snapshot, err error) error {
 	}
 	if err != nil {
 		return err
+	}
+	admin := m.adminTenant
+	if admin == "" {
+		admin = DefaultAdminTenant
+	}
+	if s != nil && s.Tenants[admin] {
+		return fmt.Errorf("tenant id %q conflicts with admin_tenant", admin)
 	}
 	m.snapshot.Store(s)
 	return nil
@@ -326,7 +371,12 @@ func localDomains(t *yaml.Node) (*yaml.Node, error) {
 	seen := map[string]bool{}
 	for i := 0; i+1 < len(t.Content); i += 2 {
 		k, v := t.Content[i], t.Content[i+1]
-		if k.Kind != yaml.ScalarNode || (k.Value != "dynamic" && k.Value != "domains") {
+		if k.Kind != yaml.ScalarNode {
+			return nil, fmt.Errorf("line %d: unknown tenant setting %q", k.Line, k.Value)
+		}
+		switch k.Value {
+		case "dynamic", "domains", "admin_hosts", "admin_tenant", "edge_routes":
+		default:
 			return nil, fmt.Errorf("line %d: unknown tenant setting %q", k.Line, k.Value)
 		}
 		if seen[k.Value] {

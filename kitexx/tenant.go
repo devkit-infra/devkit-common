@@ -27,6 +27,20 @@ const TenantKey = tenantx.Key
 // in deployed environments.
 const TenantDomainsDataID = tenantx.DataID
 
+// DefaultAdminTenant is the default platform tenant ID for admin gateways.
+const DefaultAdminTenant = tenantx.DefaultAdminTenant
+
+// TenantEdgeRoute configures a route that bypasses Host-based tenant lookup
+// and instead authenticates via client.edges.
+type TenantEdgeRoute struct {
+	// PathPrefix matches the request path (exact match or prefix starting with "/").
+	PathPrefix string `yaml:"path_prefix"`
+	// TenantHeader optionally names a request header written by the trusted
+	// edge carrying the tenant ID. When empty, the route runs without a tenant
+	// (system route for shared resources such as media decryption keys).
+	TenantHeader string `yaml:"tenant_header"`
+}
+
 // TenantConfig is the `tenant:` section.
 type TenantConfig struct {
 	// Dynamic resolves a tenant for every request. Default false: the
@@ -36,6 +50,25 @@ type TenantConfig struct {
 	// framework reads that file itself; deployed environments read
 	// tenant-domains.yaml from Nacos and ignore this field.
 	Domains map[string]string `yaml:"domains"`
+	// AdminHosts turns an HTTP gateway into an admin gateway: only these hosts
+	// are accepted, bound to AdminTenant (default "platform"), isolated from
+	// consumer brand domains in tenant-domains.yaml.
+	AdminHosts []string `yaml:"admin_hosts"`
+	// AdminTenant is the platform tenant ID for admin authentication and admin
+	// gateways (default "platform"). Never listed in JobTenants or allowed for
+	// member tokens.
+	AdminTenant string `yaml:"admin_tenant"`
+	// EdgeRoutes lists routes that bypass Host lookup and instead require a
+	// valid client.edges proof.
+	EdgeRoutes []TenantEdgeRoute `yaml:"edge_routes"`
+}
+
+// AdminTenantID returns the configured admin tenant ID or DefaultAdminTenant.
+func (c TenantConfig) AdminTenantID() string {
+	if s := strings.TrimSpace(c.AdminTenant); s != "" {
+		return s
+	}
+	return DefaultAdminTenant
 }
 
 var tenantPollInterval = 5 * time.Second
@@ -43,17 +76,18 @@ var tenantLocalPollInterval = time.Second
 
 type tenantRuntime struct {
 	*tenantx.Manager
-	local  string
-	nacos  *nacosx.Client
-	sub    *nacosx.Subscription
-	stop   chan struct{}
-	done   chan struct{}
-	once   sync.Once
-	mu     sync.Mutex
-	last   string
-	have   bool
-	down   bool
-	warned time.Time
+	adminHosts map[string]bool
+	local      string
+	nacos      *nacosx.Client
+	sub        *nacosx.Subscription
+	stop       chan struct{}
+	done       chan struct{}
+	once       sync.Once
+	mu         sync.Mutex
+	last       string
+	have       bool
+	down       bool
+	warned     time.Time
 }
 
 // TenantID returns the tenant of the request. In dynamic mode it is the
@@ -78,7 +112,33 @@ func (rt *Runtime) openTenants() error {
 		tenantx.Install(nil)
 		return nil
 	}
-	t := &tenantRuntime{Manager: tenantx.NewManager(nil), stop: make(chan struct{}), done: make(chan struct{})}
+	adminTenant := rt.Config.Tenant.AdminTenantID()
+	if !tenantx.ValidID(adminTenant) {
+		return fmt.Errorf("kitexx: tenant.admin_tenant %q is invalid", adminTenant)
+	}
+	var adminHosts map[string]bool
+	if len(rt.Config.Tenant.AdminHosts) > 0 {
+		adminHosts = make(map[string]bool, len(rt.Config.Tenant.AdminHosts))
+		for _, raw := range rt.Config.Tenant.AdminHosts {
+			h, err := tenantx.NormalizeDomain(raw)
+			if err != nil {
+				return fmt.Errorf("kitexx: tenant.admin_hosts %q: %w", raw, err)
+			}
+			adminHosts[h] = true
+		}
+	}
+	for i, r := range rt.Config.Tenant.EdgeRoutes {
+		if !strings.HasPrefix(r.PathPrefix, "/") {
+			return fmt.Errorf("kitexx: tenant.edge_routes[%d].path_prefix %q must start with '/'", i, r.PathPrefix)
+		}
+	}
+	t := &tenantRuntime{
+		Manager:    tenantx.NewManager(nil),
+		adminHosts: adminHosts,
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+	}
+	t.Manager.SetAdminTenant(adminTenant)
 	var err error
 	if localTenantSource() {
 		var dir string
@@ -91,8 +151,9 @@ func (rt *Runtime) openTenants() error {
 				var s *tenantx.Snapshot
 				s, err = tenantx.ParseLocal(b)
 				if err == nil {
-					_ = t.Apply(s, nil)
-					t.last, t.have = string(b), true
+					if err = t.Apply(s, nil); err == nil {
+						t.last, t.have = string(b), true
+					}
 				}
 			}
 			if err != nil {
@@ -143,7 +204,10 @@ func (t *tenantRuntime) watchNacos() error {
 		t.sub = sub
 		return err
 	}
-	_ = t.Apply(s, nil)
+	if err := t.Apply(s, nil); err != nil {
+		t.sub = sub
+		return err
+	}
 	t.last, t.have = content, true
 	t.sub = sub
 	return nil
@@ -262,6 +326,89 @@ func (rt *Runtime) ResolveTenant(host string) (id string, status int) {
 		return "", 403
 	}
 	return id, 0
+}
+
+// IsAdminGateway reports whether this runtime was configured with
+// tenant.admin_hosts.
+func (rt *Runtime) IsAdminGateway() bool {
+	return rt != nil && rt.tenants != nil && len(rt.tenants.adminHosts) > 0
+}
+
+// ResolveAdminHost validates host against tenant.admin_hosts and returns the
+// platform admin tenant ID.
+func (rt *Runtime) ResolveAdminHost(host string) (string, bool) {
+	if !rt.IsAdminGateway() {
+		return "", false
+	}
+	d, err := tenantx.NormalizeDomain(host)
+	if err != nil {
+		return "", false
+	}
+	if !rt.tenants.adminHosts[d] {
+		return "", false
+	}
+	return rt.tenants.AdminTenant(), true
+}
+
+// CheckTenant reports whether id is a currently active business tenant.
+// It returns 0 on success, 503 when the mapping is unavailable, or 403 when
+// id is invalid or unknown.
+func (rt *Runtime) CheckTenant(id string) int {
+	if rt == nil || rt.tenants == nil {
+		return 503
+	}
+	err := rt.tenants.Check(id)
+	if err == nil {
+		return 0
+	}
+	if errors.Is(err, tenantx.ErrUnavailable) {
+		return 503
+	}
+	return 403
+}
+
+// IsAllowedOriginHost reports whether host is currently allowed as a browser
+// CORS origin host under dynamic tenant mode.
+func (rt *Runtime) IsAllowedOriginHost(host string) bool {
+	if rt == nil || rt.tenants == nil {
+		return false
+	}
+	if rt.IsAdminGateway() {
+		_, ok := rt.ResolveAdminHost(host)
+		return ok
+	}
+	_, status := rt.ResolveTenant(host)
+	return status == 0
+}
+
+// TenantlessContext clears tenant, user identity, and admin audit from ctx,
+// for verified system routes that serve shared non-tenant resources.
+func TenantlessContext(ctx context.Context) context.Context {
+	if _, ok := AdminAuditFromContext(ctx); ok {
+		ctx = context.WithValue(ctx, adminTenantAuditKey{}, nil)
+	}
+	return tenantx.Clear(ctx)
+}
+
+// WithServiceTenant binds ctx to tenantID with all user identity cleared, for
+// trusted callbacks (such as webhookx) and internal system flows that resolve
+// the tenant from verified business records. Downstream calls proceed under
+// service_identity only.
+func WithServiceTenant(ctx context.Context, tenantID string) (context.Context, error) {
+	if _, ok := AdminAuditFromContext(ctx); ok {
+		ctx = context.WithValue(ctx, adminTenantAuditKey{}, nil)
+	}
+	m := tenantx.Current()
+	if m == nil {
+		if tenantID != strings.TrimSpace(os.Getenv(TenantEnv)) {
+			return nil, fmt.Errorf("kitexx: tenant %q is not this deployment's %s", tenantID, TenantEnv)
+		}
+		return tenantx.Clear(ctx), nil
+	}
+	if err := m.Check(tenantID); err != nil {
+		return nil, fmt.Errorf("kitexx: service tenant %q: %w", tenantID, err)
+	}
+	return tenantx.With(tenantx.Clear(ctx), tenantID), nil
 }
 
 // CheckTenantRuntime reports whether rt loaded the domain mapping that
@@ -480,10 +627,17 @@ func AdminAuditFromContext(ctx context.Context) (AdminTenantAudit, bool) {
 // that require a user login refuse it. Record the administrator in this
 // process with AdminAuditFromContext before making such a call.
 func AdminTenantContext(ctx context.Context, target string, allowedTenantIDs []string) (context.Context, error) {
+	uid, hasUID := UID(ctx)
+	if m := tenantx.Current(); m != nil && m.IsAdminTenant(target) {
+		if hasUID && Realm(ctx) == authx.RealmAdmin && TenantID(ctx) == target {
+			audit := AdminTenantAudit{UID: uid, OriginalTenant: target, TargetTenant: target}
+			return context.WithValue(ctx, adminTenantAuditKey{}, audit), nil
+		}
+		return nil, authx.ErrTenantForbidden
+	}
 	if err := authx.CheckAllowedTenant(ctx, target, allowedTenantIDs); err != nil {
 		return nil, err
 	}
-	uid, _ := UID(ctx)
 	audit := AdminTenantAudit{UID: uid, OriginalTenant: TenantID(ctx), TargetTenant: target}
 	record := func(c context.Context) context.Context {
 		return context.WithValue(c, adminTenantAuditKey{}, audit)

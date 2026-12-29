@@ -54,11 +54,24 @@ func CheckAllowedTenant(ctx context.Context, target string, allowedTenantIDs []s
 // contextTenant is the tenant an authentication operation works in: "" in
 // static mode, and an error in dynamic mode when ctx has no known tenant.
 func contextTenant(ctx context.Context) (string, error) {
+	return contextTenantCheck(ctx, false)
+}
+
+// contextTenantForRealm behaves like contextTenant, and additionally permits
+// the platform admin tenant when realm is RealmAdmin.
+func contextTenantForRealm(ctx context.Context, realm Realm) (string, error) {
+	return contextTenantCheck(ctx, realm == RealmAdmin)
+}
+
+func contextTenantCheck(ctx context.Context, allowAdmin bool) (string, error) {
 	m := tenantx.Current()
 	if m == nil {
 		return "", nil
 	}
 	id := tenantx.Get(ctx)
+	if allowAdmin && m.IsAdminTenant(id) {
+		return id, nil
+	}
 	if err := m.Check(id); err != nil {
 		if errors.Is(err, tenantx.ErrUnavailable) {
 			return "", err
@@ -96,7 +109,7 @@ func tenantAlive(tenant, sid string) string { return tenantAlivePrefix(tenant) +
 // resolved or verified; the authentication service calls it after checking
 // the user's credentials.
 func (i *Issuer) LoginTenant(ctx context.Context, tenantID string, realm Realm, uid int64) (Tokens, error) {
-	current, err := contextTenant(ctx)
+	current, err := contextTenantForRealm(ctx, realm)
 	if err != nil {
 		return Tokens{}, err
 	}
@@ -107,6 +120,17 @@ func (i *Issuer) LoginTenant(ctx context.Context, tenantID string, realm Realm, 
 		return Tokens{}, err
 	}
 	return i.login(ctx, tenantID, realm, uid)
+}
+
+func tenantAllowsRealm(tenant string, realm Realm) bool {
+	m := tenantx.Current()
+	if m == nil {
+		return true
+	}
+	if m.IsAdminTenant(tenant) {
+		return realm == RealmAdmin
+	}
+	return true
 }
 
 // checkLogoutTenant refuses a logout with a token of another tenant before
@@ -126,7 +150,7 @@ func (i *Issuer) checkLogoutTenant(ctx context.Context, tenant, refreshToken, ac
 				return fmt.Errorf("authx: logout lookup: %w", err)
 			}
 			var rec refreshRecord
-			if json.Unmarshal([]byte(raw), &rec) == nil && rec.TenantID != tenant {
+			if json.Unmarshal([]byte(raw), &rec) == nil && (rec.TenantID != tenant || !tenantAllowsRealm(tenant, rec.Realm)) {
 				return ErrTenantMismatch
 			}
 			break
@@ -134,7 +158,7 @@ func (i *Issuer) checkLogoutTenant(ctx context.Context, tenant, refreshToken, ac
 	}
 	if accessToken != "" {
 		if c, err := parse(i.keys, i.cfg.issuer(), accessToken, jwt.WithoutClaimsValidation()); err == nil {
-			if c.TenantID != tenant {
+			if c.TenantID != tenant || !tenantAllowsRealm(tenant, Realm(c.Realm)) {
 				return ErrTenantMismatch
 			}
 		}

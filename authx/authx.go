@@ -381,7 +381,7 @@ return 0`)
 // already verified, and returns its tokens. With single_session the
 // previous session of the principal ends atomically.
 func (i *Issuer) Login(ctx context.Context, realm Realm, uid int64) (Tokens, error) {
-	tenant, err := contextTenant(ctx)
+	tenant, err := contextTenantForRealm(ctx, realm)
 	if err != nil {
 		return Tokens{}, err
 	}
@@ -450,7 +450,7 @@ func (i *Issuer) issue(ctx context.Context, tenant string, realm Realm, uid int6
 // A retired token presented again means it leaked: every session of the
 // principal is revoked and ErrRefreshReplayed returned.
 func (i *Issuer) Refresh(ctx context.Context, refreshToken string) (Tokens, error) {
-	tenant, err := contextTenant(ctx)
+	tenant, err := contextTenantCheck(ctx, true)
 	if err != nil {
 		return Tokens{}, err
 	}
@@ -464,7 +464,7 @@ func (i *Issuer) Refresh(ctx context.Context, refreshToken string) (Tokens, erro
 		if used != "" {
 			var rec refreshRecord
 			if json.Unmarshal([]byte(used), &rec) == nil {
-				if rec.TenantID != tenant {
+				if rec.TenantID != tenant || !tenantAllowsRealm(tenant, rec.Realm) {
 					return Tokens{}, ErrRefreshInvalid
 				}
 				if rerr := i.RevokeAll(ctx, rec.Realm, rec.UID, ReasonRefreshReplayed); rerr != nil {
@@ -482,7 +482,7 @@ func (i *Issuer) Refresh(ctx context.Context, refreshToken string) (Tokens, erro
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 		return Tokens{}, ErrRefreshInvalid
 	}
-	if rec.TenantID != tenant {
+	if rec.TenantID != tenant || !tenantAllowsRealm(tenant, rec.Realm) {
 		return Tokens{}, ErrRefreshInvalid
 	}
 	// The session must still be alive (not logged out, not replaced). A Redis
@@ -512,7 +512,7 @@ func (i *Issuer) Refresh(ctx context.Context, refreshToken string) (Tokens, erro
 // Logout ends the session the refresh or access token belongs to and
 // blacklists the access token (jti) until it would have expired. Idempotent.
 func (i *Issuer) Logout(ctx context.Context, refreshToken, accessToken string) error {
-	tenant, err := contextTenant(ctx)
+	tenant, err := contextTenantCheck(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -592,7 +592,7 @@ func (i *Issuer) Logout(ctx context.Context, refreshToken, accessToken string) e
 // (disabled, password_reset, ...); the gateway's 1005 answer carries it.
 // Empty means unknown.
 func (i *Issuer) RevokeAll(ctx context.Context, realm Realm, uid int64, reason string) error {
-	tenant, err := contextTenant(ctx)
+	tenant, err := contextTenantForRealm(ctx, realm)
 	if err != nil {
 		return err
 	}
@@ -708,7 +708,7 @@ func (v *Verifier) Verify(ctx context.Context, accessToken string) (Identity, er
 	if err != nil || uid <= 0 {
 		return Identity{}, ErrInvalidToken
 	}
-	tenant, err := contextTenant(ctx)
+	tenant, err := contextTenantForRealm(ctx, v.Realm())
 	if err != nil {
 		return Identity{}, err
 	}

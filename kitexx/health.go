@@ -157,7 +157,7 @@ func (rt *Runtime) readinessChecks() []*readinessCheck {
 	}
 	if rt.Config.Tenant.Dynamic {
 		t := rt.tenants
-		checks = append(checks, &readinessCheck{name: "tenant_domains", critical: true, fn: func(context.Context) error {
+		checks = append(checks, &readinessCheck{name: "tenant_domains", critical: !rt.IsAdminGateway(), fn: func(context.Context) error {
 			if t == nil || len(t.Load().Domains) == 0 {
 				return errors.New("tenant domains are unavailable")
 			}

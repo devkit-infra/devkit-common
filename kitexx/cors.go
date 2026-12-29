@@ -12,4 +12,7 @@ package kitexx
 type CORSConfig struct {
 	Enabled        bool     `yaml:"enabled"`
 	AllowedOrigins []string `yaml:"allowed_origins"`
+	// AllowTenantDomains dynamically allows browser origins whose host is
+	// currently mapped in tenant-domains.yaml (or tenant.admin_hosts).
+	AllowTenantDomains bool `yaml:"allow_tenant_domains"`
 }

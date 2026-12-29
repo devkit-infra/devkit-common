@@ -12,8 +12,17 @@ import (
 
 // CDNConfig is s3.cdn: signed delivery lines in front of the buckets.
 type CDNConfig struct {
-	Lines []CDNLineConfig `yaml:"lines"`
+	// ForceBackup promotes backup lines ahead of primary lines while keeping
+	// primary lines as trailing fallbacks.
+	ForceBackup bool            `yaml:"force_backup"`
+	Lines       []CDNLineConfig `yaml:"lines"`
+	// Factories supplies custom LineSigner builders keyed by CDNLineConfig.Mode
+	// (such as "bunny") for Config.Validate and Open without global state.
+	Factories map[string]SignerFactory `yaml:"-"`
 }
+
+// SignerFactory builds a custom LineSigner for a CDNLineConfig.Mode value.
+type SignerFactory func(line CDNLineConfig, prefix string) (LineSigner, error)
 
 // CDNLineConfig is one configured CDN line.
 type CDNLineConfig struct {
@@ -53,8 +62,12 @@ type SignedURL struct {
 
 // CDN selects lines by region and weight. It is safe for concurrent use.
 type CDN struct {
-	lines []Line
+	forceBackup bool
+	lines       []Line
 }
+
+// ForceBackup reports whether backup lines are prioritized ahead of primary lines.
+func (c *CDN) ForceBackup() bool { return c != nil && c.forceBackup }
 
 func (l CDNLineConfig) signer(prefix string) (*HMACSigner, error) {
 	secret := l.Secret
@@ -78,7 +91,10 @@ func (l CDNLineConfig) signer(prefix string) (*HMACSigner, error) {
 	}
 }
 
-func (c *CDNConfig) build(prefix string) (private, public *CDN, err error) {
+// Build constructs private and public CDN selectors from c, using factories
+// for custom line modes (such as "bunny") and built-in HMAC signers for
+// "path" (default) and "query".
+func (c *CDNConfig) Build(prefix string, factories map[string]SignerFactory) (private, public *CDN, err error) {
 	var priv, pub []Line
 	names := make(map[string]bool)
 	for i, l := range c.Lines {
@@ -89,7 +105,12 @@ func (c *CDNConfig) build(prefix string) (private, public *CDN, err error) {
 			return nil, nil, fmt.Errorf("s3x: duplicate CDN line %q", l.Name)
 		}
 		names[l.Name] = true
-		s, err := l.signer(prefix)
+		var s LineSigner
+		if f, ok := factories[l.Mode]; ok && f != nil {
+			s, err = f(l, prefix)
+		} else {
+			s, err = l.signer(prefix)
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("s3x: s3.cdn line %q: %w", l.Name, err)
 		}
@@ -101,16 +122,20 @@ func (c *CDNConfig) build(prefix string) (private, public *CDN, err error) {
 		}
 	}
 	if len(priv) > 0 {
-		if private, err = NewCDN(priv...); err != nil {
+		if private, err = NewCDNWithConfig(c.ForceBackup, priv...); err != nil {
 			return nil, nil, err
 		}
 	}
 	if len(pub) > 0 {
-		if public, err = NewCDN(pub...); err != nil {
+		if public, err = NewCDNWithConfig(c.ForceBackup, pub...); err != nil {
 			return nil, nil, err
 		}
 	}
 	return private, public, nil
+}
+
+func (c *CDNConfig) build(prefix string) (private, public *CDN, err error) {
+	return c.Build(prefix, c.Factories)
 }
 
 func (c *CDNConfig) validate() error {
@@ -124,10 +149,16 @@ func (c *CDNConfig) open(prefix string) (*CDN, *CDN, error) {
 
 // NewCDN builds a selector from lines, including custom signers.
 func NewCDN(lines ...Line) (*CDN, error) {
+	return NewCDNWithConfig(false, lines...)
+}
+
+// NewCDNWithConfig builds a selector from lines with an explicit forceBackup
+// flag. When forceBackup is true, backup lines are tried before primary lines.
+func NewCDNWithConfig(forceBackup bool, lines ...Line) (*CDN, error) {
 	if len(lines) == 0 {
 		return nil, fmt.Errorf("s3x: CDN needs at least one line")
 	}
-	c := &CDN{}
+	c := &CDN{forceBackup: forceBackup}
 	names := make(map[string]bool)
 	for _, l := range lines {
 		if l.Name == "" || l.Signer == nil {
@@ -197,12 +228,12 @@ func (c *CDN) ordered(region string) []Line {
 			backupGlobal = append(backupGlobal, l)
 		}
 	}
-	primary, otherPrimary := primarySpecific, primaryGlobal
-	if len(primary) == 0 {
-		primary, otherPrimary = primaryGlobal, nil
+	groups := [][]Line{primarySpecific, primaryGlobal, backupSpecific, backupGlobal}
+	if c.forceBackup {
+		groups = [][]Line{backupSpecific, backupGlobal, primarySpecific, primaryGlobal}
 	}
 	var out []Line
-	for _, group := range [][]Line{primary, backupSpecific, backupGlobal, otherPrimary} {
+	for _, group := range groups {
 		for len(group) > 0 {
 			var l Line
 			l, group = pickLine(group)
@@ -267,7 +298,20 @@ func (c *CDN) Verify(signedURL string) (string, error) {
 }
 
 // CDN returns the configured delivery lines of this bucket, or nil.
-func (c *Client) CDN() *CDN { return c.cdn }
+func (c *Client) CDN() *CDN { return c.cdn.Load() }
+
+// SetCDN atomically replaces the delivery lines of this bucket at runtime
+// (for example on a Nacos configuration update).
+func (c *Client) SetCDN(cdn *CDN) { c.cdn.Store(cdn) }
+
+// SetCDNs atomically replaces the delivery lines of this bucket and, when a
+// public bucket is configured, the public bucket as well.
+func (c *Client) SetCDNs(private, public *CDN) {
+	c.cdn.Store(private)
+	if c.public != nil {
+		c.public.cdn.Store(public)
+	}
+}
 
 // SignOption changes the scope of a CDN signature.
 type SignOption func(*signOptions)
@@ -344,8 +388,9 @@ func (c *Client) SignedURLs(key, region string, ttl time.Duration, opts ...SignO
 	if err != nil {
 		return nil, err
 	}
-	if c.cdn == nil {
+	cdn := c.CDN()
+	if cdn == nil {
 		return nil, fmt.Errorf("s3x: no CDN lines configured for this bucket (s3.cdn.lines)")
 	}
-	return c.cdn.SignAll(req)
+	return cdn.SignAll(req)
 }

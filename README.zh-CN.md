@@ -661,8 +661,15 @@ HMAC 签名不包含主机名和基础路径。提供相同内容的主线路和
 
 `CDN.Sign` 返回 `CDN.SignAll` 中第一个成功的 URL；某条线路无法签名时会尝试下一条可用线路。
 
-明确指定了请求地域的线路优先于未指定地域的线路。服务在这些线路中按权重选择主线路。
-没有可用主线路时使用备用线路。服务端不探测 CDN 健康状态；`SignedURLs` 为客户端提供切换用的备选地址。
+线路优先级顺序为：指定地域主线路 → 全局主线路 → 指定地域备用线路 → 全局备用线路，
+各组内按权重随机选择。设置 `force_backup: true` 时可将备用线路提升至主线路之前
+（`backupSpecific → backupGlobal → primarySpecific → primaryGlobal`）。
+服务端不探测 CDN 健康状态；`SignedURLs` 为客户端提供切换用的备选地址。
+
+要使用 CDN 厂商自己的签名方式，实现 `s3x.LineSigner` 并在**调用 `kitexx.NewRuntime` 之前**
+给 `cfg.S3.CDN.Factories`（`yaml:"-"`）赋值，使 `Config.Validate` 与 `Open` 在启动期即可识别自定义
+`mode`（`CDNConfig.Build` 同样支持），或调用 `rt.S3.SignWith` / `s3x.NewCDNWithConfig`。
+运行期可通过 `rt.S3.SetCDN` 与 `rt.S3.SetCDNs(privateCDN, publicCDN)` 原子热更新私有桶及公开桶的 CDN 线路。
 
 路径签名 URL 的格式是
 `<base_url>/_signed/<expires>.<depth>.<hmac>/<prefix>/<directory>/<file>`。
@@ -995,9 +1002,21 @@ log / enforce（拒绝，1007）；没写时取环境变量 `SERVICE_IDENTITY`�
 `TENANT_CODE` 指定的静态租户，`kitexx.TenantID(ctx)` 返回该值。请在部署中的所有网关
 和 RPC 服务上开启；切换模式需要重启。
 
-动态模式下，`hertzx.New` 会安装 `hertzx.Tenant(rt)`。它只根据 HTTP `Host` 请求头
+动态模式下，`hertzx.New` 会安装 `hertzx.Tenant(rt)`。默认情况下，它只根据 HTTP `Host` 请求头
 解析租户：转为小写，去掉端口和末尾的点。请求体、查询参数和转发请求头都不会决定租户。
 未知域名返回 403。`/healthz` 和 `/readyz` 无需租户域名即可访问。
+
+动态模式同时提供三项网关能力：
+
+- **管理后台独立域名（`tenant.admin_hosts` / `tenant.admin_tenant`）**：配置 `admin_hosts` 后，
+  后台网关只接受白名单域名并绑定平台管理租户（默认 `"platform"`，禁止与业务租户重名）。
+  即使消费端品牌映射被清空，管理网关的 `RealmAdmin` 认证与 `/readyz`（标记为 `degraded`）仍保持可用；
+  普通会员令牌与服务身份携带平台租户均会被拒绝。
+- **可信边缘路由（`tenant.edge_routes`）**：命中 `path_prefix` 的路由跳过 `Host` 映射，改为强制校验
+  `client.edges`（复用多密钥轮换与 `Guard` 真实客户端 IP 限流）。未配 `tenant_header` 时以无租户系统态放行
+  （用于共享资源如解密密钥回源）；配置 `tenant_header` 时校验并注入边缘传入的租户。
+- **动态 CORS（`cors.allow_tenant_domains: true`）**：实时放行当前 `tenant-domains.yaml`（或 `admin_hosts`）
+  中的浏览器 Origin，新增域名无需重启网关。
 
 框架自己读取域名映射：
 
@@ -1010,6 +1029,11 @@ log / enforce（拒绝，1007）；没写时取环境变量 `SERVICE_IDENTITY`�
 # conf/local.yaml
 tenant:
   dynamic: true
+  # admin_tenant: platform          # 可选，默认 "platform"
+  # admin_hosts:                    # 可选，开启管理后台独立域名隔离
+  #   - admin.localhost
+  # edge_routes:                    # 可选，需同时配置 client.edges
+  #   - path_prefix: /internal/media/key
   domains:
     a.localhost: tenant_a
     b.localhost: tenant_b
@@ -1098,7 +1122,14 @@ ctx, err := kitexx.AdminTenantContext(ctx, target, allowedTenantIDs)
 切换到动态租户前，请排空 outbox，或为所有未发送记录回填 `tenant_id`；动态消费者会把没有租户的事件送入死信队列。Kafka 主题只能允许可信服务写入，因为消费者信任事件中保存的租户。
 
 数据库、Redis 和 Kafka 连接仍在启动时选定。各租户共享这些连接，因此业务查询必须按
-`kitexx.TenantID(ctx)` 过滤。延迟任务（`delayx`）不保存租户。
+`kitexx.TenantID(ctx)` 过滤。
+
+**延迟任务（`delayx`）与可信回调。** 动态模式下 `delayx` 会在每行记录保存 `tenant_id`
+（`delayx.DynamicDDL()` / `delayx.TenantColumn`，由 `EnsureFrameworkTables` 检查）。
+`Schedule`、`Cancel` 与 `Abort` 均强制要求 `ctx` 携带租户；调度器执行 handler 前校验租户状态，
+清空用户身份并注入纯净租户上下文（已停用租户直接标记失败，映射暂不可用时退避重试）。静态模式自动忽略
+`tenant_id`，兼容旧表。对于 `webhookx` 等从业务订单反查租户的可信回调，使用
+`kitexx.WithServiceTenant(ctx, tenantID)` 校验并绑定服务态租户上下文。
 
 ### 后台操作审计 `hertzx.Audit`
 

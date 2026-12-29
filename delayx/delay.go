@@ -47,6 +47,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/internal/tenantx"
 	"github.com/devkit-infra/devkit-common/metricsx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
@@ -110,6 +111,7 @@ var ErrClaimLost = errors.New("delayx: task claim lost")
 // Task is one row of delayed_task.
 type Task struct {
 	ID        int64      `gorm:"column:id;primaryKey;autoIncrement"`
+	TenantID  string     `gorm:"column:tenant_id"`
 	Kind      string     `gorm:"column:kind"`
 	Key       string     `gorm:"column:task_key"`
 	RunAt     time.Time  `gorm:"column:run_at"`
@@ -141,6 +143,34 @@ const DDL = `CREATE TABLE IF NOT EXISTS delayed_task (
   KEY idx_delayed_task_due (status, run_at),
   KEY idx_delayed_task_key (kind, task_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`
+
+// TenantColumn adds the dynamic-tenant column and index to an existing
+// delayed_task table.
+const TenantColumn = `ALTER TABLE delayed_task
+  ADD COLUMN tenant_id VARCHAR(64) NOT NULL DEFAULT '' COMMENT '动态租户 ID' AFTER id,
+  ADD KEY idx_delayed_task_tenant (tenant_id, status, run_at)`
+
+// DynamicDDL is the delayed_task table with tenant_id, for services running
+// with tenant.dynamic: true.
+func DynamicDDL() string {
+	return `CREATE TABLE IF NOT EXISTS delayed_task (
+  id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  tenant_id   VARCHAR(64)  NOT NULL DEFAULT '' COMMENT '动态租户 ID',
+  kind        VARCHAR(64)  NOT NULL COMMENT 'handler 名，如 order.cancel-unpaid',
+  task_key    VARCHAR(128) NOT NULL DEFAULT '' COMMENT '业务键，如订单号；kind+key 可取消',
+  run_at      DATETIME(3)  NOT NULL COMMENT '到点时间，UTC',
+  payload     JSON         NOT NULL,
+  status      VARCHAR(16)  NOT NULL DEFAULT 'pending' COMMENT 'pending running done failed cancelled',
+  attempts    INT          NOT NULL DEFAULT 0,
+  last_error  VARCHAR(512) NOT NULL DEFAULT '',
+  locked_at   DATETIME(3)  NULL COMMENT '认领时间，运行中每个心跳刷新',
+  created_at  DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  updated_at  DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  KEY idx_delayed_task_due (status, run_at),
+  KEY idx_delayed_task_key (kind, task_key),
+  KEY idx_delayed_task_tenant (tenant_id, status, run_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`
+}
 
 // Handler runs one task; payload is what Schedule stored. Return nil when
 // done (also when there was nothing left to do), an error to retry later.
@@ -241,7 +271,20 @@ func (s *Scheduler) Schedule(ctx context.Context, tx *gorm.DB, kind, key string,
 		return 0, fmt.Errorf("delayx: encode payload of %s: %w", kind, err)
 	}
 	t := &Task{Kind: kind, Key: key, RunAt: runAt.UTC(), Payload: b, Status: StatusPending}
-	if err := tx.WithContext(ctx).Create(t).Error; err != nil {
+	db := tx.WithContext(ctx)
+	if tenantx.Enabled() {
+		tid := tenantx.Get(ctx)
+		if tid == "" {
+			return 0, fmt.Errorf("delayx: schedule %s: missing tenant in dynamic tenant mode", kind)
+		}
+		if err := tenantx.Current().Check(tid); err != nil {
+			return 0, fmt.Errorf("delayx: schedule %s: tenant %q: %w", kind, tid, err)
+		}
+		t.TenantID = tid
+	} else {
+		db = db.Omit("TenantID")
+	}
+	if err := db.Create(t).Error; err != nil {
 		return 0, fmt.Errorf("delayx: schedule %s: %w", kind, err)
 	}
 	zlog.Ctx(ctx).Info("task scheduled", zlog.Str("kind", kind), zlog.Str("key", key), zlog.Int("task_id", t.ID), zlog.Str("run_at", runAt.UTC().Format(time.RFC3339)))
@@ -258,8 +301,15 @@ func (s *Scheduler) Cancel(ctx context.Context, tx *gorm.DB, kind, key string) (
 	if tx == nil {
 		tx = s.db
 	}
-	res := tx.WithContext(ctx).Model(&Task{}).Where("kind = ? AND task_key = ? AND status = ?", kind, key, StatusPending).
-		Updates(map[string]any{"status": StatusCancel, "updated_at": time.Now()})
+	q := tx.WithContext(ctx).Model(&Task{}).Where("kind = ? AND task_key = ? AND status = ?", kind, key, StatusPending)
+	if tenantx.Enabled() {
+		tid := tenantx.Get(ctx)
+		if tid == "" {
+			return 0, fmt.Errorf("delayx: cancel %s: missing tenant in dynamic tenant mode", kind)
+		}
+		q = q.Where("tenant_id = ?", tid)
+	}
+	res := q.Updates(map[string]any{"status": StatusCancel, "updated_at": time.Now()})
 	if res.Error != nil {
 		return 0, res.Error
 	}
@@ -283,8 +333,15 @@ func (s *Scheduler) Abort(ctx context.Context, tx *gorm.DB, kind, key string) (i
 		tx = s.db
 	}
 	var ids []int64
-	if err := tx.WithContext(ctx).Model(&Task{}).Where("kind = ? AND task_key = ? AND status IN ?", kind, key, []string{StatusPending, StatusRunning}).
-		Pluck("id", &ids).Error; err != nil {
+	q := tx.WithContext(ctx).Model(&Task{}).Where("kind = ? AND task_key = ? AND status IN ?", kind, key, []string{StatusPending, StatusRunning})
+	if tenantx.Enabled() {
+		tid := tenantx.Get(ctx)
+		if tid == "" {
+			return 0, fmt.Errorf("delayx: abort %s: missing tenant in dynamic tenant mode", kind)
+		}
+		q = q.Where("tenant_id = ?", tid)
+	}
+	if err := q.Pluck("id", &ids).Error; err != nil {
 		return 0, err
 	}
 	if len(ids) == 0 {
@@ -493,7 +550,11 @@ func (s *Scheduler) claimDue(ctx context.Context, kinds []string, limit int) ([]
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		now := s.dbNow(ctx, tx)
 		var rows []Task
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+		q := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
+		if !tenantx.Enabled() {
+			q = q.Omit("TenantID")
+		}
+		if err := q.
 			Where("kind IN ? AND ((status = ? AND run_at <= ?) OR (status = ? AND locked_at < ?))",
 				kinds, StatusPending, now, StatusRunning, now.Add(-s.cfg.stale())).
 			Order("run_at").Limit(limit).Find(&rows).Error; err != nil {
@@ -614,11 +675,55 @@ func (s *Scheduler) run(ctx context.Context, t *Task) {
 		metricsx.DelayTasksRun.WithLabelValues(t.Kind, "no_handler").Inc()
 		return
 	}
+	runCtx := ctx
+	if tenantx.Enabled() {
+		now := s.dbNow(bctx, s.db)
+		failTenant := func(msg string) {
+			s.db.WithContext(bctx).Model(t).Where("status = ? AND locked_at = ?", StatusRunning, heldAt).Updates(map[string]any{
+				"status":     StatusFailed,
+				"attempts":   t.Attempts + 1,
+				"last_error": clip(msg),
+				"locked_at":  nil,
+				"updated_at": now,
+			})
+			metricsx.DelayTasksRun.WithLabelValues(t.Kind, "failed").Inc()
+			logger.Error(msg, zlog.Str("tenant_id", t.TenantID))
+		}
+		if t.TenantID == "" {
+			failTenant("delayx: missing tenant_id in dynamic tenant mode")
+			return
+		}
+		if err := tenantx.Current().Check(t.TenantID); err != nil {
+			if errors.Is(err, tenantx.ErrUnavailable) {
+				attempts := t.Attempts + 1
+				if attempts >= s.cfg.maxAttempts() {
+					failTenant("delayx: tenant domains unavailable: " + err.Error())
+					return
+				}
+				next := now.Add(backoff(attempts))
+				s.db.WithContext(bctx).Model(t).Where("status = ? AND locked_at = ?", StatusRunning, heldAt).Updates(map[string]any{
+					"status":     StatusPending,
+					"attempts":   attempts,
+					"last_error": clip(err.Error()),
+					"locked_at":  nil,
+					"run_at":     next,
+					"updated_at": now,
+				})
+				metricsx.DelayTasksRun.WithLabelValues(t.Kind, "retry").Inc()
+				logger.Warn("delayed task deferred: tenant domains unavailable", zlog.Str("tenant_id", t.TenantID), zlog.Str("next", next.UTC().Format(time.RFC3339)))
+				return
+			}
+			failTenant(fmt.Sprintf("delayx: tenant %q is unknown or disabled", t.TenantID))
+			return
+		}
+		runCtx = tenantx.With(tenantx.Clear(runCtx), t.TenantID)
+		logger = logger.With(zlog.Str("tenant_id", t.TenantID))
+	}
 	timeout := sp.timeout
 	if timeout <= 0 {
 		timeout = s.cfg.timeout()
 	}
-	rctx, cancel := context.WithCancelCause(ctx)
+	rctx, cancel := context.WithCancelCause(runCtx)
 	rctx, tcancel := context.WithTimeout(rctx, timeout)
 	s.track(t.ID, cancel)
 	stopBeat := s.heartbeat(rctx, t, &heldMu, &heldAt, cancel)

@@ -98,7 +98,9 @@ func TestScheduler(t *testing.T) {
 	}
 	// stale running (a process died mid-run): claimed again
 	stale := time.Now().Add(-10 * time.Minute)
-	db.Create(&Task{Kind: "order.cancel-unpaid", Key: "STALE", RunAt: stale, Payload: []byte(`{"order_no":"STALE"}`), Status: StatusRunning, LockedAt: &stale})
+	if err := db.Omit("TenantID").Create(&Task{Kind: "order.cancel-unpaid", Key: "STALE", RunAt: stale, Payload: []byte(`{"order_no":"STALE"}`), Status: StatusRunning, LockedAt: &stale}).Error; err != nil {
+		t.Fatal(err)
+	}
 
 	s.Start(ctx)
 	defer s.Stop()
@@ -110,7 +112,7 @@ func TestScheduler(t *testing.T) {
 	byKey := map[string]Task{}
 	poll(func() bool {
 		var rows []Task
-		if err := db.Order("id").Find(&rows).Error; err != nil {
+		if err := db.Omit("TenantID").Order("id").Find(&rows).Error; err != nil {
 			t.Fatal(err)
 		}
 		clear(byKey)
@@ -138,18 +140,18 @@ func TestScheduler(t *testing.T) {
 	// first failure put it back to pending with a backoff; pull run_at forward for the test
 	waitFor(t, func() bool {
 		var f Task
-		db.First(&f, failID)
+		db.Omit("TenantID").First(&f, failID)
 		return f.Attempts == 1 && f.Status == StatusPending && f.LastError == "boom"
 	})
 	db.Model(&Task{}).Where("id = ?", failID).Update("run_at", time.Now())
 	s.poke()
 	waitFor(t, func() bool {
 		var f Task
-		db.First(&f, failID)
+		db.Omit("TenantID").First(&f, failID)
 		return f.Status == StatusFailed
 	})
 	var f Task
-	db.First(&f, failID)
+	db.Omit("TenantID").First(&f, failID)
 	if f.Attempts != 2 || failures.Load() != 2 {
 		t.Fatalf("failed task: attempts=%d handler calls=%d", f.Attempts, failures.Load())
 	}
@@ -246,7 +248,7 @@ func TestOwnKindsOnly(t *testing.T) {
 		t.Fatalf("admin claimed %d (%v): ran admin=%d member=%d", n, err, adminRan.Load(), memberRan.Load())
 	}
 	var pending []Task
-	db.Where("status = ?", StatusPending).Order("kind").Find(&pending)
+	db.Omit("TenantID").Where("status = ?", StatusPending).Order("kind").Find(&pending)
 	if len(pending) != 2 || pending[0].Kind != "member.phone-region" || pending[1].Kind != "nobody.owns" || pending[0].LastError != "" {
 		t.Fatalf("pending after admin: %+v", pending)
 	}

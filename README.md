@@ -994,10 +994,19 @@ different content must use different secrets.
 `CDN.Sign` returns the first successful URL of `CDN.SignAll`, trying the next
 eligible line when a line cannot sign the request.
 
-Lines that name the requested region are preferred over lines without regions.
-Among them the service chooses a primary line by weight. Backup lines are used
-when no primary line is available. The server does not probe CDN health;
-`SignedURLs` gives the client alternatives for failover.
+Lines are ordered as: region-specific primary lines, then global primary lines,
+then region-specific backup lines, then global backup lines. Within each group
+a line is selected by weight. Setting `force_backup: true` promotes backup
+lines ahead of primary lines (`backupSpecific → backupGlobal → primarySpecific → primaryGlobal`).
+The server does not probe CDN health; `SignedURLs` gives the client
+alternatives for failover.
+
+For a provider's own scheme, implement `s3x.LineSigner` and assign custom mode
+builders to `cfg.S3.CDN.Factories` (`yaml:"-"`) **before calling `kitexx.NewRuntime`**
+so `Config.Validate` and `Open` recognize the custom `mode` at startup (also
+accepted by `CDNConfig.Build`), or call `rt.S3.SignWith` / `s3x.NewCDNWithConfig`.
+At runtime, `rt.S3.SetCDN(cdn)` and `rt.S3.SetCDNs(privateCDN, publicCDN)` swap
+the active CDN lines atomically.
 
 A path-signed URL is
 `<base_url>/_signed/<expires>.<depth>.<hmac>/<prefix>/<directory>/<file>`.
@@ -1537,11 +1546,30 @@ When it is off, every service keeps the static tenant of `TENANT_CODE`, and
 `kitexx.TenantID(ctx)` returns that value. Enable it in every gateway and RPC
 service of the deployment; switching modes needs a restart.
 
-`hertzx.New` installs `hertzx.Tenant(rt)` in dynamic mode. It resolves the
-tenant from the HTTP `Host` header alone: lowercase, without port or trailing
-dot. Request bodies, query parameters and forwarded headers never select a
-tenant. Unknown domains get 403. `/healthz` and `/readyz` remain accessible
-without a tenant domain.
+`hertzx.New` installs `hertzx.Tenant(rt)` in dynamic mode. By default it
+resolves the tenant from the HTTP `Host` header alone: lowercase, without port
+or trailing dot. Request bodies, query parameters and forwarded headers never
+select a tenant. Unknown domains get 403. `/healthz` and `/readyz` remain
+accessible without a tenant domain.
+
+Additional gateway capabilities in dynamic mode:
+
+- **Admin gateway (`tenant.admin_hosts` / `tenant.admin_tenant`)**: listing
+  `admin_hosts` isolates a back-office gateway to those hosts under the
+  platform admin tenant (default `"platform"`, which must not collide with any
+  business tenant in `tenant-domains.yaml`). Admin authentication (`RealmAdmin`)
+  and `/readyz` on an admin gateway remain available even when consumer brand
+  domains are empty (`tenant_domains` reports `degraded` instead of 503);
+  member tokens and service-identity calls carrying the platform tenant are
+  refused.
+- **Trusted edge routes (`tenant.edge_routes`)**: routes matching `path_prefix`
+  bypass `Host` lookup and instead require a valid `client.edges` proof
+  (preserving multi-key rotation and real client IP rate limiting in `Guard`).
+  Without `tenant_header` the route runs tenantless for shared resources; with
+  `tenant_header` the verified edge header selects and validates the tenant.
+- **Dynamic CORS (`cors.allow_tenant_domains: true`)**: allows browser origins
+  whose host is currently present in `tenant-domains.yaml` (or `admin_hosts`)
+  without restarting the gateway.
 
 The framework reads the domain mapping itself:
 
@@ -1555,6 +1583,11 @@ The framework reads the domain mapping itself:
 # conf/local.yaml
 tenant:
   dynamic: true
+  # admin_tenant: platform          # optional; default "platform"
+  # admin_hosts:                    # optional; enables admin gateway host isolation
+  #   - admin.localhost
+  # edge_routes:                    # optional; requires client.edges
+  #   - path_prefix: /internal/media/key
   domains:
     a.localhost: tenant_a
     b.localhost: tenant_b
@@ -1671,7 +1704,18 @@ the tenant stored in the event.
 
 Database, Redis and Kafka connections are still selected at start-up. Tenants
 share those connections, so business queries must filter by
-`kitexx.TenantID(ctx)`. Delayed tasks (`delayx`) do not store a tenant.
+`kitexx.TenantID(ctx)`.
+
+**Delayed tasks (`delayx`) and trusted callbacks.** In dynamic mode `delayx`
+stores `tenant_id` on each row (`delayx.DynamicDDL()` / `delayx.TenantColumn`,
+checked by `EnsureFrameworkTables`). `Schedule`, `Cancel` and `Abort` require a
+tenant in `ctx`; before running a handler, the scheduler validates the stored
+tenant and injects a service-only tenant context (user identity cleared). Tasks
+for disabled tenants fail immediately; tasks whose tenant mapping is temporarily
+unavailable are retried. Static mode omits `tenant_id` so older tables keep
+working. For trusted callbacks (such as `webhookx`) that resolve a tenant from
+verified business records, use `kitexx.WithServiceTenant(ctx, tenantID)` to
+bind a validated tenant with user identity cleared.
 
 ### Audit log of a back office with `hertzx.Audit`
 
