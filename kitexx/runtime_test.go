@@ -22,7 +22,7 @@ func TestRuntimeWithoutMySQL(t *testing.T) {
 		t.Error("mysql disabled: DB stays nil")
 	}
 	opts, err := rt.Options()
-	if err != nil || len(opts) != 16 {
+	if err != nil || len(opts) != 17 {
 		t.Errorf("options: %d %v", len(opts), err)
 	}
 }

@@ -40,8 +40,8 @@ func TestOptionsWithoutRegistry(t *testing.T) {
 	// validation / idempotency middlewares, meta handler, drain timeout,
 	// connection limit and its reporter; a local registry only for readiness
 	// and the draining wait, without Nacos.
-	if len(opts) != 16 {
-		t.Fatalf("expected 16 options without a registry, got %d", len(opts))
+	if len(opts) != 17 {
+		t.Fatalf("expected 17 options without a registry, got %d", len(opts))
 	}
 }
 
