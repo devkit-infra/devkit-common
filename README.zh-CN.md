@@ -51,7 +51,7 @@ kitexx.Run(svr, cfg.Config)
 
 ### `kitexx` 为服务提供了什么
 
-- **优雅退出。** 收到 SIGINT/SIGTERM（及未被忽略的 SIGHUP）后，服务先从 Nacos 注销，继续服务 `shutdown.deregister_wait`（默认 3 秒）让调用方刷新实例列表，然后关闭监听，给在途请求最多 `shutdown.drain_timeout`（默认 15 秒），最后按显式阶段（入口监听 → Kafka 消费者、延时任务、outbox 转发器等后台工作者 → 服务的 `OnShutdown` 钩子 → 框架基础设施与 trace 刷盘）带单钩子和总预算时限执行清理。`deregister_wait + drain_timeout` 加清理余量应小于平台的强杀超时（Kubernetes 默认 30 秒）。
+- **优雅退出。** 收到 SIGINT/SIGTERM（及未被忽略的 SIGHUP）后，服务先从 Nacos 注销，继续服务 `shutdown.deregister_wait`（默认 3 秒，未启用 Nacos 时同样等待）让调用方刷新实例列表，然后关闭监听，给在途请求最多 `shutdown.drain_timeout`（默认 15 秒），最后按显式阶段（入口监听 → Kafka 消费者、延时任务、outbox 转发器等后台工作者 → 服务的 `OnShutdown` 钩子 → 框架基础设施与 trace 刷盘）带单钩子和总预算时限执行清理。`deregister_wait + drain_timeout` 加清理余量应小于平台的强杀超时（Kubernetes 默认 30 秒）。
 - **统一的日志格式。** Kitex 内部日志和你的日志一样走 zlog（带 `logger=kitex`，`caller` 是 Kitex 里打日志的那一行），handler 的 panic 是一条记录，堆栈放在 `stack` 字段里，JSON 日志采集不会被破坏。
 - **跟随请求的 `trace_id`。** 服务端中间件取调用方传来的 `trace_id`，没有就生成一个，写进这次请求的每一条日志（`zlog.Ctx(ctx)`）；`ClientOptions`（TTHeader 传输）会把它继续传给本服务调用的其他服务，采集系统里用一个 id 就能看到整条调用链。请求日志里还会记录调用方是谁（`from`）。
 - **链路追踪（OpenTelemetry）。** 配置里写上 `otel.endpoint`（OTLP gRPC 采集端，比如 Tempo 的 4317 端口），每个 RPC 就自动有一个服务端 span，本服务调用别人时有一个客户端 span，W3C `traceparent` 随 TTHeader 传给被调方，所以 Grafana 里能看到整条调用链的瀑布图。这时日志里的 `trace_id` **就是** span 的 trace id，Loki 和 Tempo 用同一个 id 互跳。只带 `trace_id` 不带 `traceparent` 的老调用方也能续上同一条 trace。`endpoint` 留空（通常是 `"${OTEL_EXPORTER_OTLP_ENDPOINT}"` 没有设置）时一切照旧：不记录 span，`trace_id` 还是原来的生成和传递方式。服务退出时会把没发完的 span 发出去。
@@ -681,6 +681,61 @@ log / enforce（拒绝，1007）；没写时取环境变量 `SERVICE_IDENTITY`�
 
 后台网关记录谁做了什么：`hertzx.Audit(h, openAPI, sink)`（app.Setup 里装在 RequireLogin 之后）对每个被审计的接口每次调用记一条 `AuditEntry`，不论成功失败：时间、realm 与 uid、IDL 里的接口标题、方法、路径、权限点、请求体和响应体（JSON 任意层级含数组、表单都打码：password、token、key、card、证件号、银行账号等键的值换成 ***；其他格式不记内容只记大小——v0.82.0 起解不开的 JSON 也算这一类、不再当表单解析：以 `{`、`[`、`"` 开头的，或有任何一个键不像字段名的请求体只记大小，因为键从不打码，而坏 JSON 的碎片连同里面的密钥会变成键；`hertzx.Bind` 回的 1001 `msg` 也不再带 JSON 解码器在原因后面打印的请求体片段，那段文字会随响应进审计；各最多 4 KiB，在字符边界上截并以 `hertzx.AuditTruncated` 结尾）、HTTP 状态与业务码、trace id、来源 IP、User-Agent 与客户端送来的设备号（`X-Device-Id`，经 Client 中间件）、耗时。哪些接口记：IDL 方法注释 `// @audit` 一定记（登录），`// @noaudit` 不记，其余看权限点——有且不以 `.view` 结尾就记。handler 不写任何东西。sink 决定记到哪；`hertzx.NewAsyncSink(store)` 把"存一批"的函数（调账号服务的 RPC、写表）变成不阻塞请求的 sink：队列 1000、每秒或满 100 条刷一次、失败整批重试一次后逐条存（一条被拒不连累同批；连续 3 条被拒判定存储宕了，同批剩下的直接丢弃，原因 `store_down`）、丢弃记日志并计入指标 `audit_entries_dropped_total{reason}`；用 kitexx.OnShutdown 注册 Close 以便退出前刷完。
 
+### 存活与就绪探针
+
+指标监听端口（`metrics.enabled: true`）和 `hertzx.New` 创建的 HTTP 服务都提供 `/healthz` 和 `/readyz`。
+
+- `/healthz` 表示存活，从不访问外部服务。启动期间、服务期间和退出期间都返回 200，直到全部退出钩子执行完毕。
+- `/readyz` 表示就绪。服务开始监听并完成注册之前，以及收到终止信号之后，返回 503。正常服务期间，
+  它并发检查已启用的 MySQL、Redis 和 Kafka，所有检查合计限时 500ms。MySQL 或 Redis 故障时返回 503。
+- Kafka 也会被检查，但默认情况下 Kafka 故障只会在响应中标记为 `degraded`，服务仍保持就绪。
+  如果服务离开 Kafka 就无法工作，设置 `kafka.critical: true`，此时 Kafka 故障会让 `/readyz` 返回 503。
+
+HTTP 探针是框架保留的路径，不经过登录、限流、租户和客户端检查。`rt.Health()` 向 HTTP 适配层提供生命周期状态。
+`metricsx.SetProbeHandlers` 把该状态接到指标监听端口，`metricsx` 因此不需要依赖 `kitexx`。
+
+退出时，就绪探针先于注销变为失败。随后服务继续提供服务 `shutdown.deregister_wait`，未启用 Nacos 或从 Nacos 注销失败时也会等待。
+指标端口在其他所有退出钩子之后关闭。
+
+```yaml
+kafka:
+  enabled: true
+  critical: false   # true：Kafka 无响应时 /readyz 返回 503
+```
+
+RPC 服务的 Kubernetes 示例。HTTP 服务可以使用相同配置，也可以让探针访问其 `service.addr` 端口：
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 60
+  containers:
+    - name: order
+      ports:
+        - name: metrics
+          containerPort: 9091
+      startupProbe:
+        httpGet:
+          path: /readyz
+          port: metrics
+        periodSeconds: 5
+        timeoutSeconds: 2
+        failureThreshold: 60
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: metrics
+        periodSeconds: 10
+        timeoutSeconds: 2
+        failureThreshold: 3
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: metrics
+        periodSeconds: 2
+        timeoutSeconds: 1
+        failureThreshold: 1
+```
+
 ### 用 `metricsx` 出指标
 
 ```yaml
@@ -689,7 +744,7 @@ metrics:
   addr: 9091        # 默认值，服务 chart 抓的就是这个端口
 ```
 
-不用写代码：开了 `metrics.enabled`，框架在这个端口提供 `/metrics`（和 `/healthz`），与服务自己的端口分开，
+不用写代码：开了 `metrics.enabled`，框架在这个端口提供 `/metrics`（和 `/healthz`、`/readyz`），与服务自己的端口分开，
 所以永远不会从 ingress 暴露出去。记录的指标：
 
 - `rpc_server_requests_total{rpc_service, rpc_method, code}` 和 `rpc_server_duration_seconds`：处理的每个 RPC；
