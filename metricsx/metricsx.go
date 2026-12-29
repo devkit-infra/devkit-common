@@ -235,8 +235,9 @@ func Handler() http.Handler {
 	return promhttp.HandlerFor(Registry, promhttp.HandlerOpts{})
 }
 
-// Serve listens on cfg's address and serves /metrics (and /healthz, a 200
-// for probes) until the returned function is called. The listener is
+// Serve listens on cfg's address and serves /metrics, /healthz (liveness)
+// and /readyz (readiness, see SetProbeHandlers) until the returned function
+// is called. The listener is
 // opened here, so a port that is taken is this call's error.
 func Serve(cfg Config) (addr string, shutdown func(context.Context) error, err error) {
 	addr, err = cfg.ListenAddr()
@@ -249,10 +250,8 @@ func Serve(cfg Config) (addr string, shutdown func(context.Context) error, err e
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", Handler())
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
+	mux.HandleFunc("/healthz", serveLive)
+	mux.HandleFunc("/readyz", serveReady)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	return ln.Addr().String(), srv.Shutdown, nil

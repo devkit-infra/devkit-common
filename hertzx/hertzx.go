@@ -193,7 +193,11 @@ func runWithRuntime(h *server.Hertz, rt *kitexx.Runtime, cfg Config, stop <-chan
 		cfg = rt.Config
 		defer runtimes.Delete(h)
 	}
+	health := rt.Health()
+	stop, stopRelay := relayStop(stop, health)
+	defer stopRelay()
 	teardown := func() {
+		health.BeginShutdown()
 		kitexx.RunShutdownHooks()
 		nacosx.CloseShared()
 	}
@@ -297,6 +301,8 @@ func runWithRuntime(h *server.Hertz, rt *kitexx.Runtime, cfg Config, stop <-chan
 		}
 	}
 
+	health.MarkReady()
+
 	select {
 	case err = <-failed: // the server gave up by itself
 	case sig := <-earlySig:
@@ -304,12 +310,8 @@ func runWithRuntime(h *server.Hertz, rt *kitexx.Runtime, cfg Config, stop <-chan
 	case sig := <-stop:
 		zlog.Info("stopping", zlog.Str("signal", sig.String()))
 	}
-	if derr := deregister(); derr != nil {
-		zlog.Warn("could not deregister from Nacos", zlog.Err(derr))
-	} else if wait := kitexx.DeregisterWait(cfg); !cfg.RegistryDisabled && cfg.Nacos.Registers() && wait > 0 && err == nil {
-		zlog.Info("deregistered; still serving while callers refresh their instance lists", zlog.Dur("wait", wait))
-		time.Sleep(wait)
-	}
+	health.BeginShutdown()
+	deregisterAndWait(cfg, deregister, err)
 	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), kitexx.DrainTimeout(cfg))
 		serr := h.Shutdown(ctx)
@@ -329,6 +331,18 @@ func runWithRuntime(h *server.Hertz, rt *kitexx.Runtime, cfg Config, stop <-chan
 	}
 	zlog.Info("server stopped")
 	return nil
+}
+
+// deregisterAndWait keeps a normally stopping server available while callers
+// and load balancers remove it, even when Nacos deregistration fails.
+func deregisterAndWait(cfg Config, deregister func() error, err error) {
+	if derr := deregister(); derr != nil {
+		zlog.Warn("could not deregister from Nacos", zlog.Err(derr))
+	}
+	if wait := kitexx.DeregisterWait(cfg); wait > 0 && err == nil {
+		zlog.Info("deregistered; still serving while callers refresh their instance lists", zlog.Dur("wait", wait))
+		time.Sleep(wait)
+	}
 }
 
 // waitListening returns once something accepts connections on addr, or with the

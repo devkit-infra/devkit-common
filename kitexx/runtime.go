@@ -2,6 +2,8 @@ package kitexx
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -44,6 +46,11 @@ type Runtime struct {
 	// the request's context (db.WithContext(ctx)) so they are spans of its
 	// trace and records of its log.
 	DB *gorm.DB
+	// ReadDB is the read-only MySQL replica (mysql.read_addr), for reports,
+	// large lists and exports; it may lag behind DB. Without a replica it is
+	// the same handle as DB. A failing replica returns errors and never falls
+	// back to the primary. nil when mysql.enabled is false.
+	ReadDB *gorm.DB
 	// Redis is the Redis / Valkey client, nil when redis.enabled is false.
 	// Commands take the request's context for the same reason.
 	Redis *redis.Client
@@ -75,9 +82,12 @@ type Runtime struct {
 	// transaction of the change that needs it, Cancel while still pending.
 	Delay *delayx.Scheduler
 
-	jobs      []jobx.Job
-	providers map[string]*httpx.Client
-	starters  []starter
+	jobs       []jobx.Job
+	providers  map[string]*httpx.Client
+	starters   []starter
+	health     *Health
+	mysqlProbe *sql.DB
+	redisProbe *redis.Client
 }
 
 // TenantEnv names the environment variable a deployment sets to say which
@@ -98,6 +108,9 @@ const infraDataID = "infra.yaml"
 // anywhere: a service whose database is not there does not take traffic, it
 // fails to start and says why.
 func NewRuntime(cfg Config) (*Runtime, error) {
+	if err := validateIdentityConfig(cfg); err != nil {
+		return nil, err
+	}
 	if err := Bootstrap(&cfg); err != nil {
 		return nil, err
 	}
@@ -106,6 +119,8 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 		nacosCloseShared()
 	}
 	rt := &Runtime{Config: cfg}
+	rt.health = newHealth(rt)
+	installHealth(rt.health)
 	if edges, err := cfg.Client.EdgeSet(); err == nil && edges.Enabled() {
 		// The release's own verify Job reaches the gateway inside the
 		// deployment, with no CDN in between; it presents the first edge's
@@ -499,6 +514,12 @@ func (rt *Runtime) openRedis() error {
 		return err
 	}
 	rt.Redis = cli
+	probeCfg := cfg.Redis
+	probeCfg.PoolSize = 1
+	if pcli, perr := redisx.Open(ctx, target, probeCfg, cfg.Service.Name); perr == nil {
+		rt.redisProbe = pcli
+		OnShutdownStage(StageInfra, "redis probe close", pcli.Close)
+	}
 	zlog.Info("redis connected", zlog.Str("addr", target.Addr), zlog.Int("db", target.DB),
 		zlog.Str("source", cfg.Redis.SourceName()), zlog.Str("role", cfg.Redis.RoleName()))
 	OnShutdownStage(StageInfra, "redis close", cli.Close)
@@ -558,8 +579,32 @@ func (rt *Runtime) openMySQL() error {
 		return err
 	}
 	rt.DB = db
+	readDB, err := mysqlx.WrapReadOnly(db)
+	if err != nil {
+		_ = mysqlx.Close(db)
+		return err
+	}
+	rt.ReadDB = readDB
+	OnShutdownStage(StageInfra, "mysql close", func() error { return closeMySQL(db, rt.ReadDB) })
+	if probeDB, perr := mysqlx.OpenProbe(target); perr == nil {
+		rt.mysqlProbe = probeDB
+		OnShutdownStage(StageInfra, "mysql probe close", probeDB.Close)
+	}
 	if sqlDB, err := db.DB(); err == nil {
 		metricsx.RegisterDBStats(sqlDB, target.DB)
+	}
+	if addr := strings.TrimSpace(cfg.MySQL.ReadAddr); addr != "" {
+		rc := cfg.MySQL
+		rc.ReadAddr = rewriteAddr(addr)
+		read, err := mysqlx.OpenRead(ctx, target, rc)
+		if err != nil {
+			return err
+		}
+		rt.ReadDB = read
+		if sqlDB, err := read.DB(); err == nil {
+			metricsx.RegisterDBStats(sqlDB, target.DB+"_read")
+		}
+		zlog.Info("mysql read replica connected", zlog.Str("addr", rc.ReadAddr), zlog.Str("db", target.DB))
 	}
 	fields := []zlog.Field{zlog.Str("addr", target.Addr), zlog.Str("db", target.DB), zlog.Str("user", target.User),
 		zlog.Str("source", cfg.MySQL.SourceName()), zlog.Str("role", cfg.MySQL.RoleName()), zlog.Str("rule", res.rule)}
@@ -570,8 +615,23 @@ func (rt *Runtime) openMySQL() error {
 		fields = append(fields, zlog.Str("fallback_reason", res.reason))
 	}
 	zlog.Info("mysql connected", fields...)
-	OnShutdownStage(StageInfra, "mysql close", func() error { return mysqlx.Close(db) })
 	return nil
+}
+
+// closeMySQL closes the replica and the primary, once when they are the same
+// pool. Both are closed even when the first one fails.
+func closeMySQL(primary, read *gorm.DB) error {
+	if read == nil || read == primary {
+		return mysqlx.Close(primary)
+	}
+	if primary != nil {
+		p, perr := primary.DB()
+		r, rerr := read.DB()
+		if perr == nil && rerr == nil && p == r {
+			return mysqlx.Close(primary)
+		}
+	}
+	return errors.Join(mysqlx.Close(read), mysqlx.Close(primary))
 }
 
 // infraDoc is the part of infra.yaml (in Nacos) the framework reads: the
@@ -647,6 +707,10 @@ type mysqlResolution struct {
 // that exists but refuses the account is not a reason to fall back: that
 // would split the data between two databases.
 func mysqlTarget(ctx context.Context, cfg Config) (mysqlResolution, error) {
+	return resolveMySQLTarget(ctx, cfg, false)
+}
+
+func resolveMySQLTarget(ctx context.Context, cfg Config, migration bool) (mysqlResolution, error) {
 	switch cfg.MySQL.SourceName() {
 	case mysqlx.SourceStatic:
 		t := cfg.MySQL.Static()
@@ -664,6 +728,9 @@ func mysqlTarget(ctx context.Context, cfg Config) (mysqlResolution, error) {
 		}
 		if missing == "" {
 			return res, nil
+		}
+		if migration {
+			return mysqlResolution{rule: mysqlRuleFallback, domain: res.domain, reason: missing}, nil
 		}
 		zlog.Warn("mysql: the service's own database is not set up yet; using the shared tenant database (source platform)",
 			zlog.Str("want_db", res.target.DB), zlog.Str("want_user", res.target.User), zlog.Str("missing", missing))
@@ -753,10 +820,14 @@ func (rt *Runtime) serveMetrics() {
 		zlog.Warn("metrics not served", zlog.Err(err))
 		return
 	}
-	OnShutdownStage(StageInfra, "metrics", func() error {
+	// The metrics listener serves the probes, so it closes after every other
+	// shutdown hook, tracing included.
+	hooksMu.Lock()
+	hooks = append(hooks, namedHook{stage: StageInfra, name: "metrics", last: true, fn: func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		return shutdown(ctx)
-	})
+	}})
+	hooksMu.Unlock()
 	zlog.Info("metrics on", zlog.Str("addr", addr), zlog.Str("path", "/metrics"))
 }

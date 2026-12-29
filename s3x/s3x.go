@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -82,6 +83,8 @@ type Config struct {
 	PublicURL string `yaml:"public_url"`
 	// Timeout of one request. Default 30s (uploads can be large).
 	Timeout config.Duration `yaml:"timeout"`
+	// CDN configures signed delivery lines. Applies to both sources.
+	CDN *CDNConfig `yaml:"cdn"`
 }
 
 const (
@@ -102,6 +105,11 @@ func (c Config) SourceName() string {
 func (c Config) Validate() error {
 	if c.Timeout < 0 {
 		return fmt.Errorf("s3x: s3.timeout %s: must not be negative", time.Duration(c.Timeout))
+	}
+	if c.CDN != nil {
+		if err := c.CDN.validate(); err != nil {
+			return err
+		}
 	}
 	switch c.SourceName() {
 	case SourceStatic:
@@ -172,6 +180,7 @@ type Client struct {
 	timeout time.Duration
 	public  *Client // the public bucket, nil without one
 	baseURL string  // the public bucket's URL base ("" on the private bucket)
+	cdn     *CDN
 }
 
 // Object is what Stat and Get say about an object.
@@ -181,6 +190,13 @@ type Object struct {
 	ContentType  string
 	LastModified time.Time
 	ETag         string
+	// CacheControl, ContentDisposition and Metadata are filled by Get,
+	// RangeGet and Stat.
+	CacheControl       string
+	ContentDisposition string
+	Metadata           map[string]string
+	// ContentRange is set by RangeGet: "bytes <start>-<end>/<total>".
+	ContentRange string
 }
 
 // ErrNotFound: no object under that key.
@@ -225,6 +241,18 @@ func Open(ctx context.Context, t Target, cfg Config, service string) (*Client, e
 	}
 	timeout := cfg.Timeout.Or(defaultTimeout)
 	c := &Client{api: api, presign: presign, bucket: t.Bucket, prefix: prefix, timeout: timeout}
+	var privateCDN, publicCDN *CDN
+	if cfg.CDN != nil {
+		var err error
+		privateCDN, publicCDN, err = cfg.CDN.open(prefix)
+		if err != nil {
+			return nil, err
+		}
+		if publicCDN != nil && t.PublicBucket == "" {
+			return nil, fmt.Errorf("s3x: s3.cdn has public lines but no public bucket")
+		}
+		c.cdn = privateCDN
+	}
 	hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := checkBucket(hctx, api, t.Bucket, prefix); err != nil {
@@ -245,7 +273,7 @@ func Open(ctx context.Context, t Target, cfg Config, service string) (*Client, e
 		if err := checkBucket(hctx, api, t.PublicBucket, prefix); err != nil {
 			return nil, fmt.Errorf("s3x: public bucket %q at %s: %w (does it exist, and may the keys list %s/?)", t.PublicBucket, t.Endpoint, err, prefix)
 		}
-		c.public = &Client{api: api, presign: presign, bucket: t.PublicBucket, prefix: prefix, timeout: timeout, baseURL: base}
+		c.public = &Client{api: api, presign: presign, bucket: t.PublicBucket, prefix: prefix, timeout: timeout, baseURL: base, cdn: publicCDN}
 	}
 	return c, nil
 }
@@ -289,7 +317,7 @@ func (c *Client) IsPublic() bool { return c.baseURL != "" }
 // the configuration, so a change of domain or CDN changes nothing stored.
 // "" on the private bucket: its files go out through PresignGet.
 func (c *Client) URL(key string) string {
-	if c.baseURL == "" {
+	if c.baseURL == "" || checkKey(key) != nil {
 		return ""
 	}
 	full := c.full(key)
@@ -309,6 +337,27 @@ func (c *Client) full(key string) string {
 		return clean
 	}
 	return c.prefix + "/" + clean
+}
+
+// checkKey refuses keys that a storage server, browser or CDN could resolve
+// outside the service's prefix.
+func checkKey(key string) error {
+	for _, seg := range strings.Split(key, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("s3x: invalid key %q: dot segments are not allowed", key)
+		}
+	}
+	return nil
+}
+
+func (c *Client) checkObjectKey(key string) error {
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	if strings.TrimLeft(key, "/") == "" {
+		return fmt.Errorf("s3x: object key is empty")
+	}
+	return nil
 }
 
 func (c *Client) listPrefix(dir string) string {
@@ -341,6 +390,18 @@ func rpcMethod(op string) string {
 		return "PresignGetObject"
 	case "presign_put":
 		return "PresignPutObject"
+	case "range_get":
+		return "GetObject"
+	case "multipart_init":
+		return "CreateMultipartUpload"
+	case "presign_upload_part":
+		return "PresignUploadPart"
+	case "multipart_list":
+		return "ListParts"
+	case "multipart_complete":
+		return "CompleteMultipartUpload"
+	case "multipart_abort":
+		return "AbortMultipartUpload"
 	default:
 		return op
 	}
@@ -373,7 +434,10 @@ func (c *Client) run(ctx context.Context, op, key string, withTimeout bool, fn f
 		defer cancel()
 	}
 	start := time.Now()
-	err := fn(runCtx)
+	err := checkKey(key)
+	if err == nil {
+		err = fn(runCtx)
+	}
 	status := "ok"
 	if err != nil {
 		status = "error"
@@ -396,21 +460,39 @@ func (c *Client) run(ctx context.Context, op, key string, withTimeout bool, fn f
 }
 
 // Put stores r under key with the content type. Keys are paths like
-// "avatars/42.png", under the service's prefix.
+// "avatars/42.png", under the service's prefix. Use PutWithOptions to attach
+// Cache-Control, Content-Disposition or user metadata.
 func (c *Client) Put(ctx context.Context, key string, r io.Reader, contentType string) error {
+	return c.PutWithOptions(ctx, key, r, contentType)
+}
+
+// PutWithOptions stores r under key with the content type and optional headers
+// or user metadata.
+func (c *Client) PutWithOptions(ctx context.Context, key string, r io.Reader, contentType string, opts ...PutOption) error {
 	return c.do(ctx, "put", key, func(ctx context.Context) error {
-		in := &s3.PutObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(c.full(key)), Body: r}
+		o, err := collectPutOptions(opts)
+		if err != nil {
+			return err
+		}
+		in := &s3.PutObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(c.full(key)), Body: r,
+			CacheControl: optional(o.cacheControl), ContentDisposition: optional(o.contentDisposition), Metadata: o.metadata}
 		if contentType != "" {
 			in.ContentType = aws.String(contentType)
 		}
-		_, err := c.api.PutObject(ctx, in)
+		_, err = c.api.PutObject(ctx, in)
 		return err
 	})
 }
 
-// PutBytes is Put for a byte slice.
+// PutBytes is Put for a byte slice. Use PutBytesWithOptions to attach headers
+// or user metadata.
 func (c *Client) PutBytes(ctx context.Context, key string, data []byte, contentType string) error {
-	return c.Put(ctx, key, bytes.NewReader(data), contentType)
+	return c.PutWithOptions(ctx, key, bytes.NewReader(data), contentType)
+}
+
+// PutBytesWithOptions is PutWithOptions for a byte slice.
+func (c *Client) PutBytesWithOptions(ctx context.Context, key string, data []byte, contentType string, opts ...PutOption) error {
+	return c.PutWithOptions(ctx, key, bytes.NewReader(data), contentType, opts...)
 }
 
 // Get returns the object's content (close it) and its metadata. Waiting for
@@ -418,14 +500,60 @@ func (c *Client) PutBytes(ctx context.Context, key string, data []byte, contentT
 // the returned body has an idle timeout of s3.timeout and stops when ctx is
 // canceled; Close releases the underlying request context.
 func (c *Client) Get(ctx context.Context, key string) (io.ReadCloser, *Object, error) {
+	return c.get(ctx, "get", key, nil)
+}
+
+// RangeGet reads bytes start through end, both inclusive. end -1 reads from
+// start to the end of the object. The returned Object.Size is the number of
+// bytes in the range. The body has the same timeouts as Get.
+func (c *Client) RangeGet(ctx context.Context, key string, start, end int64) (io.ReadCloser, *Object, error) {
+	if err := c.checkObjectKey(key); err != nil {
+		return nil, nil, err
+	}
+	if start < 0 || end < -1 || (end != -1 && end < start) {
+		return nil, nil, fmt.Errorf("s3x: invalid range %d-%d", start, end)
+	}
+	r := fmt.Sprintf("bytes=%d-", start)
+	if end >= 0 {
+		r += strconv.FormatInt(end, 10)
+	}
+	return c.get(ctx, "range_get", key, &byteRange{header: r, start: start, end: end})
+}
+
+type byteRange struct {
+	header     string
+	start, end int64
+}
+
+func (r *byteRange) check(out *s3.GetObjectOutput) error {
+	cr := aws.ToString(out.ContentRange)
+	spec, ok := strings.CutPrefix(cr, "bytes ")
+	span, total, ok2 := strings.Cut(spec, "/")
+	a, b, ok3 := strings.Cut(span, "-")
+	start, err1 := strconv.ParseInt(a, 10, 64)
+	end, err2 := strconv.ParseInt(b, 10, 64)
+	if !ok || !ok2 || !ok3 || err1 != nil || err2 != nil || total == "" || start != r.start || end < start || (r.end >= 0 && end > r.end) {
+		return fmt.Errorf("s3x: storage did not honor range %q (Content-Range %q)", r.header, cr)
+	}
+	if out.ContentLength != nil && *out.ContentLength != end-start+1 {
+		return fmt.Errorf("s3x: storage returned inconsistent length for range %q", r.header)
+	}
+	return nil
+}
+
+func (c *Client) get(ctx context.Context, op, key string, r *byteRange) (io.ReadCloser, *Object, error) {
 	var body io.ReadCloser
 	var obj *Object
-	err := c.run(ctx, "get", key, false, func(spanCtx context.Context) error {
+	err := c.run(ctx, op, key, false, func(spanCtx context.Context) error {
 		reqCtx, cancelReq := context.WithCancelCause(spanCtx)
 		hdrTimer := time.AfterFunc(c.timeout, func() {
 			cancelReq(context.DeadlineExceeded)
 		})
-		out, err := c.api.GetObject(reqCtx, &s3.GetObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(c.full(key))})
+		in := &s3.GetObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(c.full(key))}
+		if r != nil {
+			in.Range = aws.String(r.header)
+		}
+		out, err := c.api.GetObject(reqCtx, in)
 		stopped := hdrTimer.Stop()
 		if err != nil {
 			cause := context.Cause(reqCtx)
@@ -444,8 +572,16 @@ func (c *Client) Get(ctx context.Context, key string) (io.ReadCloser, *Object, e
 			}
 			return reqCtx.Err()
 		}
+		if r != nil {
+			if err := r.check(out); err != nil {
+				_ = out.Body.Close()
+				cancelReq(nil)
+				return err
+			}
+		}
 		body = &timedBody{rc: out.Body, ctx: reqCtx, cancel: cancelReq, timeout: c.timeout}
-		obj = &Object{Key: key, Size: aws.ToInt64(out.ContentLength), ContentType: aws.ToString(out.ContentType), LastModified: aws.ToTime(out.LastModified), ETag: aws.ToString(out.ETag)}
+		obj = &Object{Key: key, Size: aws.ToInt64(out.ContentLength), ContentType: aws.ToString(out.ContentType), LastModified: aws.ToTime(out.LastModified), ETag: aws.ToString(out.ETag),
+			CacheControl: aws.ToString(out.CacheControl), ContentDisposition: aws.ToString(out.ContentDisposition), Metadata: out.Metadata, ContentRange: aws.ToString(out.ContentRange)}
 		return nil
 	})
 	return body, obj, err
@@ -498,7 +634,8 @@ func (c *Client) Stat(ctx context.Context, key string) (*Object, error) {
 		if err != nil {
 			return mapErr(err)
 		}
-		obj = &Object{Key: key, Size: aws.ToInt64(out.ContentLength), ContentType: aws.ToString(out.ContentType), LastModified: aws.ToTime(out.LastModified), ETag: aws.ToString(out.ETag)}
+		obj = &Object{Key: key, Size: aws.ToInt64(out.ContentLength), ContentType: aws.ToString(out.ContentType), LastModified: aws.ToTime(out.LastModified), ETag: aws.ToString(out.ETag),
+			CacheControl: aws.ToString(out.CacheControl), ContentDisposition: aws.ToString(out.ContentDisposition), Metadata: out.Metadata}
 		return nil
 	})
 	return obj, err
@@ -580,7 +717,8 @@ func (c *Client) PresignGet(ctx context.Context, key string, ttl time.Duration) 
 }
 
 // PresignPut returns a URL a client can PUT the file to directly for ttl,
-// with the content type it must send.
+// with the content type it must send. To attach PutOption values (which add
+// signed headers the client must send), use PresignPutRequest.
 func (c *Client) PresignPut(ctx context.Context, key, contentType string, ttl time.Duration) (string, error) {
 	var u string
 	err := c.do(ctx, "presign_put", key, func(ctx context.Context) error {

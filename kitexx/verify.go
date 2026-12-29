@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"gorm.io/gorm"
+
 	"github.com/devkit-infra/devkit-common/kafkax"
 	"github.com/devkit-infra/devkit-common/nacosx"
 	"github.com/devkit-infra/devkit-common/verifyx"
@@ -81,15 +83,7 @@ func (rt *Runtime) frameworkChecks() []verifyx.Check {
 			case mysqlRuleFallback:
 				zlog.Warn("verify mysql: the service still runs on the shared tenant database (mysql.source service, inputs missing)", zlog.Str("missing", rt.mysql.reason))
 			}
-			var dirty int
-			row := rt.DB.WithContext(ctx).Raw("SELECT COALESCE(MAX(dirty), 0) FROM schema_migrations").Row()
-			if err := row.Scan(&dirty); err != nil {
-				return nil // no migrations table: nothing to say
-			}
-			if dirty != 0 {
-				return errors.New("schema_migrations is dirty: a migration failed half way")
-			}
-			return nil
+			return migrationsClean(ctx, rt.DB, cfg.Service.Name)
 		}})
 	}
 	if rt.Redis != nil {
@@ -208,4 +202,32 @@ func (rt *Runtime) GatewayURL() string {
 		return "http://127.0.0.1:8080"
 	}
 	return "http://127.0.0.1:" + strconv.Itoa(addr.Port)
+}
+
+// migrationsClean is the post-deploy check on the migration records: none of
+// this service's migrations stopped half way. The record table is shared by
+// the services of a database (mysqlx/migrate.go), so the question is asked of
+// this service's record; a table without the service column is another
+// tool's (golang-migrate's version and dirty), where any dirty record counts.
+// No table: nothing to say.
+func migrationsClean(ctx context.Context, db *gorm.DB, service string) error {
+	var hasDirty, hasService int
+	if err := db.WithContext(ctx).Raw("SELECT COALESCE(SUM(COLUMN_NAME = 'dirty'), 0), COALESCE(SUM(COLUMN_NAME = 'service'), 0) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'schema_migrations'").Row().Scan(&hasDirty, &hasService); err != nil {
+		return err
+	}
+	if hasDirty == 0 {
+		return nil
+	}
+	q, args := "SELECT COALESCE(MAX(dirty), 0) FROM schema_migrations", []any(nil)
+	if hasService != 0 {
+		q, args = q+" WHERE service = ?", []any{service}
+	}
+	var dirty int
+	if err := db.WithContext(ctx).Raw(q, args...).Row().Scan(&dirty); err != nil {
+		return err
+	}
+	if dirty != 0 {
+		return errors.New("schema_migrations is dirty: a migration failed half way")
+	}
+	return nil
 }

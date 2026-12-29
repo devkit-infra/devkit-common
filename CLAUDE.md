@@ -171,7 +171,21 @@ same way.
   unless ignored) into `WaitIDLDepsContext`, `RunJob`, `RunVerify`, and
   `RunDLQ`;
   (3) `shutdown.deregister_wait` is a `*config.Duration` so an explicit `0s`
-  differs from "unset" (default 3s).
+  differs from "unset" (default 3s), and applies with or without Nacos.
+  (4) `kitexx/health.go` holds readiness: `/readyz` is 503 until the server
+  listens and registers, and from the first termination signal. `kitexx.Run`
+  only observes signals alongside Kitex's own handler and unsubscribes after
+  the first one, so Kitex still stops the server and a second Ctrl-C still
+  kills the process. `Runtime.Run` watches for a signal during start-up
+  (`signalContext` with `health.BeginShutdown`) and hands over to Kitex with
+  `stop()` followed by `health.Draining()`: `stop()` waits for the watching
+  goroutine, which may hold a signal it has taken out of the channel and not
+  reported yet (`TestStartupSignalIsNotLostAtTheHandoff`); without the wait
+  the server started with the signal already consumed, never ready and never
+  stopping. The metrics listener closes after every other shutdown
+  hook; `metricsx` receives the probe handlers through `SetProbeHandlers` and
+  imports no other devkit-common package.
+
 - `nacosx/services.go`: `WatchServices`, the owner's requirement that every service logs who came,
   who went and everything that is alive (name, number of instances). It needs a naming client of
   its own with `UpdateCacheWhenEmpty`: measured against Nacos 2.4.3, the default client is never
@@ -407,6 +421,19 @@ same way.
   rerun would commit without what the outer one had written. The subtest in
   `TestAgainstMySQL` first proves that its two transactions do deadlock
   under plain `db.Transaction`.
+- `mysqlx/replica.go`: optional `mysql.read_addr` opens a separate pool for
+  `Runtime.ReadDB`; every connection sets `transaction_read_only`. Without it
+  `ReadDB` is a read-only handle on the primary's pool (`WrapReadOnly`), where
+  the GORM guard is all there is: `readStatementAllowed` therefore scans the
+  statement like MySQL does (`readTokens`) and judges the statement, not its
+  first word: `WITH ... DELETE`, a second statement behind `;` and the
+  executable comments (`/*! ... */`) are refused. A configured replica never
+  falls back to the primary. `closeMySQL` closes both pools once.
+- `redisx/statbuffer.go`, `kitexx/statbuffer.go`: statistics only, never
+  financial ledgers. Lua moves increments into a pending batch; MySQL records
+  the batch id and writes counters in one transaction; only then is the pending
+  batch deleted. The final flush runs at the beginning of `StageInfra`.
+  `mysqlx` and `redisx` do not import each other.
 - `redisx`: the `mysqlx` shape for Redis / Valkey (`Config` with enabled /
   source / role, `Target`, `Open` with `redisotel` tracing, `New` for programs
   that are not services). `source platform` reuses `mysqlx.ResolveKind` with
@@ -424,6 +451,24 @@ same way.
   positive costs one GORM pass and a `checked, nothing to change` line, never a spurious ALTER.
   Before: HasColumn / HasIndex per column, planned twice -> ~800 queries for ser-admin's 20
   tables, 2.6s per start and per test (the owner asked why a handler package took 60s).
+- `mysqlx/migrate.go`, `kitexx/migrate_sql.go`: explicit `--migrate`, before
+  `NewRuntime` and `app.Setup`. One dedicated connection holds `GET_LOCK`
+  throughout and is discarded afterwards; every statement uses that connection.
+  The history is per service (`MigrationOptions.Service`, kitexx passes
+  `service.name`): services that share a database (`mysql.source platform`,
+  nine of sportsbook's) each migrate the tables they own, so both record
+  tables carry a `service` column, the lock is `<database>/<service>`, and
+  only creating or converting the record tables takes the database's lock
+  (`createTables`). It was per database until the review of 2026-12-29: the
+  second service was told the first one's files had changed or were missing.
+  `schema_migrations` keeps `version` and `dirty`, one row per service, for
+  `--verify` (`migrationsClean`, its own row); a table without the service
+  column is another tool's (golang-migrate), adopted by a baseline, which
+  adds the column. A service that finds tables and no records of its own is
+  asked for a baseline, `0` included: nothing says whose the tables are.
+  `schema_migrations_audit` records attempts. MySQL DDL commits implicitly, so a
+  failure stays dirty until `--migrate-resolve`. Never run in takeover mode.
+  `rt.AutoMigrate` remains the read-only drift check in uat and prod.
 - `kitexx/idldeps.go`: the dependency gate. `make gen` writes `idl.deps` (IDL generation =
   `git rev-list --count <idl.lock> -- <service>/`, for the service and each IDLS dependency; the
   template copies it to `cmd/<svc>/idl.deps`, main.go embeds it, `SetIDLDeps`). Instances register
@@ -566,6 +611,11 @@ same way.
   without it go-redis ignores the deadline of a command's ctx, and a Redis
   that accepts connections and answers nothing holds a request for 40 s.
   Tests on miniredis (it supports CLIENT SETNAME).
+- `redisx/sliding.go`, `hertzx/sliding.go`: optional sliding window limits per
+  custom dimension, in addition to the per-IP limits of `hertzx.Guard`. One
+  Lua script and one hashed key per decision use Redis `TIME`; Redis failures
+  are fail-closed unless `FailOpen` is set. Metrics use the fixed limiter name,
+  never the dimensions.
 - `internal/lease`: a key in Redis held by this process (SET NX PX, renewed
   every ttl/3, compare-and-delete), used by `redisx.WithLock` and by whatever
   else must have one holder. The point of having it once is the second way to
@@ -817,7 +867,19 @@ same way.
   `row.Password` is the access key) and params carry
   `secret_env=...&path_style=...&insecure=...&region=...` (`TargetFromRow`);
   the seed row of dev is shaped that way. Tests use gofakes3 (in-memory
-  S3, including presigned URLs).
+  S3, including presigned URLs). `multipart.go`: optional `PutOption`s on
+  Put / PutBytes / PresignPut and InitMultipart; multipart parts are uploaded
+  directly by the client through PresignUploadPart, and ListParts resumes.
+  `run` refuses `.` and `..` key segments for every operation. `sign.go` and
+  `cdn.go`: `s3.cdn.lines` issues path-prefix HMAC URLs (HLS children inherit
+  the token) or query URLs; the CDN edge or origin must verify them and strip
+  the path token before fetching from S3. The default mode is query; a
+  path line needs `WithDirectory`. `CDN.SignAll` skips a line that cannot sign
+  the object (a path line and an object at the root of the service) and
+  returns `ErrDirectoryRequired` for a path line that only lacks the
+  directory: skipping it sent every request of a caller that forgot the
+  option to the backup line, silently. `TestSeaweedFS` runs when
+  `S3X_TEST_ENDPOINT` is set.
 - `kitexx/rpcclient.go`: the protections of `ClientOptions` (owner asked
   2026-10-07 why third-party calls had them and internal calls did not):
   `WithRPCTimeout` 3s, `WithConnectTimeout` 1s, `WithFailureRetry` with

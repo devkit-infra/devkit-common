@@ -75,6 +75,15 @@ type Config struct {
 	MaxOpen         int             `yaml:"max_open"`
 	MaxIdle         int             `yaml:"max_idle"`
 	ConnMaxLifetime config.Duration `yaml:"conn_max_lifetime"`
+	// ReadAddr is the optional read replica, "host:port", for every source.
+	// Empty: Runtime.ReadDB is Runtime.DB. The replica uses the database,
+	// account and parameters resolved for the primary.
+	ReadAddr string `yaml:"read_addr"`
+	// ReadMaxOpen, ReadMaxIdle and ReadConnMaxLifetime size the replica's own
+	// pool. Defaults 20, 5 and 30m, independent of the primary pool.
+	ReadMaxOpen         int             `yaml:"read_max_open"`
+	ReadMaxIdle         int             `yaml:"read_max_idle"`
+	ReadConnMaxLifetime config.Duration `yaml:"read_conn_max_lifetime"`
 	// SlowQuery is the latency from which a query is logged at warn
 	// ("mysql slow query"). Default 200ms.
 	SlowQuery config.Duration `yaml:"slow_query"`
@@ -199,6 +208,9 @@ func (c Config) Validate() error {
 	if !c.Enabled {
 		return nil
 	}
+	if err := c.validateRead(); err != nil {
+		return err
+	}
 	switch c.SourceName() {
 	case SourceService:
 		if d := strings.TrimSpace(c.Domain); d != "" && !domainRE.MatchString(d) {
@@ -303,6 +315,22 @@ func Open(ctx context.Context, t Target, cfg Config) (*gorm.DB, error) {
 	}
 	log.opened()
 	return db, nil
+}
+
+// OpenProbe opens a dedicated lightweight single-connection pool for readiness
+// probes so a saturated business connection pool cannot cause /readyz to fail.
+func OpenProbe(t Target) (*sql.DB, error) {
+	if t.Addr == "" || t.DB == "" || t.User == "" {
+		return nil, fmt.Errorf("mysqlx: probe target is incomplete: addr=%q db=%q user=%q", t.Addr, t.DB, t.User)
+	}
+	sqlDB, err := sql.Open("mysql", t.DSN())
+	if err != nil {
+		return nil, fmt.Errorf("mysqlx: probe pool: %w", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+	sqlDB.SetConnMaxLifetime(5 * time.Minute)
+	return sqlDB, nil
 }
 
 // Close closes the pool behind db; nil is fine.

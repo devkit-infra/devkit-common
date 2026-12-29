@@ -52,7 +52,8 @@ kitexx.Run(svr, cfg.Config)
 ### What `kitexx` gives a service
 
 - **Graceful stop.** On SIGINT/SIGTERM (and SIGHUP unless ignored) the service
-  leaves Nacos, keeps serving for `shutdown.deregister_wait` (default 3s) so
+  makes `/readyz` return 503, leaves Nacos, keeps serving for
+  `shutdown.deregister_wait` (default 3s, also without Nacos) so
   callers can refresh their instance lists, closes the listener, gives
   in-flight requests up to `shutdown.drain_timeout` (default 15s), and runs
   teardown in stages (ingress listeners → background workers such as Kafka
@@ -364,11 +365,36 @@ mysql:
   deadlock ended the outer one too.
 - `rt` belongs to the framework: a service takes from it, never adds to it.
 
+### Read replica: `rt.ReadDB`
+
+Use `rt.ReadDB` for reports, large lists and exports that tolerate replication
+lag. Writes, transactions and reads that must see the latest data use `rt.DB`.
+
+```yaml
+mysql:
+  enabled: true
+  read_addr: "${MYSQL_READ_ADDR:-}"
+  read_max_open: 20
+  read_max_idle: 5
+  read_conn_max_lifetime: 30m
+```
+
+`read_addr` works with every `mysql.source`. The replica uses the database,
+account and parameters resolved for the primary, in a separate pool whose size
+does not depend on the primary pool. When `read_addr` is empty, `rt.ReadDB` is
+the same handle as `rt.DB`. When it is set, every replica connection is
+read-only (`transaction_read_only`), and writes through `rt.ReadDB` return an
+error. If the replica is unavailable at start-up, the service does not start;
+if it fails later, queries return an error and are not sent to the primary.
+Both pools close on shutdown, and a shared handle closes once. For a stronger
+guarantee, give the replica an account that only has read privileges.
+
 ### Schema from the models: `rt.AutoMigrate`
 
 **The table structure lives in the project's `lib/model/mysql`, one Go struct
 per table; the service that owns a table brings it up to date at start-up.**
-No SQL migration files for business tables, no `CREATE TABLE` in a repo:
+By default, business tables need no SQL migration files and a repo has no `CREATE TABLE`
+(for changes that need hand-written SQL, see [Explicit SQL migrations](#explicit-sql-migrations---migrate)):
 
 ```go
 // app/app.go
@@ -412,7 +438,7 @@ narrow a type (a shorter varchar, a smaller integer or a signed one made
 unsigned, fewer decimal digits, text to varchar: the service refuses to start
 and names the column, because the ALTER could truncate or reject rows); any
 change that needs data backfilled. Those go through a hand-written migration
-agreed with whoever runs the database.
+agreed with whoever runs the database, executed with `--migrate`.
 
 Where it is allowed: on in `local` and `dev`, where the schema follows the
 code; off in `uat` and `prod`, where it only logs what differs and the
@@ -428,6 +454,112 @@ declares them.
 Tests: `testx.New(t, "ser-bet", testx.WithMySQL(""), testx.WithModels(mysql.Bet{}))`
 gives an empty database with the framework tables and the service's tables
 from the models; no SQL migrations anywhere.
+
+### Explicit SQL migrations: `--migrate`
+
+`--migrate` applies versioned SQL files before a release and exits. Normal
+service start-up never runs these files. The command runs before
+`kitexx.NewRuntime` and `app.Setup`; it opens only the service's MySQL database.
+It resolves `mysql.source` `static`, `platform` and `service` as the runtime does:
+`platform` and `service` also read `infra.yaml` from Nacos, and `platform` reads
+the platform's datasource table.
+
+If `mysql.source` is `service` and the service's own database is not configured,
+`--migrate`, `--migrate-baseline` and `--migrate-resolve` refuse to run before
+connecting to a database. Configure the service's own database, or, if the
+service needs to migrate the shared tenant database, explicitly set:
+
+```yaml
+mysql:
+  source: platform
+```
+
+Normal service start-up still falls back to the shared tenant database during
+the transition.
+
+```sh
+./order --migrate
+./order --migrate --migrate-dir=/app/migrations
+./order --migrate --migrate-lock-timeout=2m
+./order --migrate-baseline=3
+./order --migrate-resolve=4:applied
+./order --migrate-resolve=4:retry
+```
+
+| Flag | Meaning |
+|------|---------|
+| `--migrate` | apply every pending migration and exit |
+| `--migrate-dir=<dir>` | directory of migration files; default `./migrations`, then `migrations` next to the executable, then `../migrations` relative to the executable |
+| `--migrate-lock-timeout=<duration>` | how long to wait for another migration of the same database; default `60s` |
+| `--migrate-baseline=<version>` | record every migration up to this version as already applied, without executing SQL, and exit |
+| `--migrate-resolve=<version>:applied` | after inspecting and completing a dirty migration by hand, mark it applied and exit |
+| `--migrate-resolve=<version>:retry` | after undoing the partial changes of a dirty migration by hand, mark it pending and exit |
+
+Files are named `<version>_<description>.up.sql`, for example
+`000001_init.up.sql`, the same files `testx.WithMySQL(dir)` reads. Versions are
+positive integers and run in numeric order; gaps are allowed. A file may contain
+several statements separated by semicolons. The MySQL client's `DELIMITER`
+command is not supported. When loading files, before connecting to a database,
+the executor rejects files that are empty or contain only comments, files
+that use `DELIMITER`, and files with unterminated quoted strings or identifiers. MySQL executable comments such as `/*!40101 ... */` are
+preserved and sent to MySQL. Comments and `DELIMITER` text inside strings and
+quoted identifiers are treated as part of those values. `*.down.sql` files are
+never executed. Do not edit or
+remove a migration after it was applied: the executor compares SHA-256 checksums
+and refuses changed, missing or out-of-order files.
+
+`testx.WithMySQL(dir)` also runs numbered files in numeric version order. It
+continues to accept legacy test file names without a numeric version.
+
+If the migration directory is missing or contains no `*.up.sql` files, every
+migration command, including baseline and resolve, exits with an error before
+connecting to a database. Normal service start-up does not read this directory.
+
+The history is the service's own. Services that share a database
+(`mysql.source: platform`) each keep a `migrations` directory for the tables
+they own; versions, the dirty state and the lock are per service
+(`service.name`), so one service's migration neither blocks nor fails
+another's. The two record tables are shared and carry a `service` column.
+
+The executor holds a MySQL `GET_LOCK`, one per service and database, on a
+single dedicated connection for the whole command. `schema_migrations` has one
+row per service, with the `version` and `dirty` columns that `--verify` reads
+for its own service. The separate
+`schema_migrations_audit` table records each attempt's service, version, file, SHA-256
+`checksum`, `duration_ms`, `executor`, status and error. The executor defaults to
+the OS user and host; set `MIGRATION_EXECUTOR` to name a pipeline or release.
+The migration account needs permission to create and change the service's tables,
+including these two.
+
+If the database already has records from another migration tool
+(`schema_migrations`, `flyway_schema_history`, `goose_db_version` or Liquibase's
+`DATABASECHANGELOG`), the executor stops without changing anything. Check which
+files that database already contains, then run `--migrate-baseline=<version>`.
+When `schema_migrations` has a record of another tool (a table without the
+`service` column, as golang-migrate keeps it), the baseline must equal its
+version; the baseline adds the column and the record becomes this service's.
+A database whose tables were created by `rt.AutoMigrate` can be baselined the
+same way.
+
+The same question is asked of every service that migrates a database which
+already holds tables, also when the tables are those of the other services
+that share it: nothing says whether this service's migrations made any of them.
+Run `--migrate-baseline=<version>` once for that service, `0` when none of its
+migrations is applied.
+
+MySQL commits DDL implicitly. Before each file the executor marks it dirty; if
+the file fails or the process stops, the database stays dirty and later runs
+refuse to continue. Inspect the database and choose one `--migrate-resolve`
+action. Resolution itself executes no migration file. If the failure cannot be
+recorded in `schema_migrations_audit`, the executor logs a warning; the database
+remains dirty.
+
+Every migration command is refused in takeover mode. After the migration, the
+service starts as usual: in `uat` and `prod`, `rt.AutoMigrate` remains a read-only
+drift check, and `--verify` checks that the service's record in `schema_migrations` is not dirty.
+
+Go programs use `mysqlx.Migrate(ctx, target, mysqlx.MigrationOptions{Service: "order", Dir: "migrations"})`;
+the service templates call `kitexx.MigrateFlag()` and `kitexx.RunMigrate(cfg)`.
 
 ### Redis with `redisx`, and idempotent requests
 
@@ -496,6 +628,185 @@ record, when:
 **A lock across replicas.** `redisx.WithLock(ctx, rt.Redis, "settle:"+matchID, 30*time.Second, func(ctx context.Context) error {...})` runs the function while holding the lock named in every replica of the service (key `lock:<service>:<name>`): settling one match, one member's balance change, one provider sync. A second caller gets `redisx.ErrLocked` at once, or after `redisx.Wait(2*time.Second)` of retrying. The lock is extended in the background while the function runs, so the TTL is how long a dead process keeps others out, not a limit on the work; if the lock is lost meanwhile (Redis gone, key deleted) the function's ctx is cancelled and WithLock returns `redisx.ErrLockLost`. A `sync.Mutex` in a handler locks one replica only, which is why `devkit lint` (rule `mutex`) flags it in handler and repo code, and why a hand-rolled `SetNX` is flagged too (rule `lock`). Metrics `locks_total{name,result}`, `lock_wait_seconds`.
 
 **A read-through cache.** `members := redisx.NewCache[repo.Member](rt.Redis, "member", 5*time.Minute).Negative(repo.ErrMemberNotFound, 30*time.Second)`, then `m, err := members.Get(ctx, id, func(ctx) (repo.Member, error) { return r.load(ctx, id) })`: the cached copy (key `cache:<service>:member:<id>`, JSON) or the loader, run once per key per process at a time so a hot key does not stampede the database, stored for the TTL ± 10%. `Negative` remembers a not-found for a short while. Writes call `members.Del(ctx, id)` after their transaction commits (deleting before it lets a concurrent read put the old value back). Redis being down turns Get into a plain loader call, warned once a minute: a cache is an optimisation, never the source of truth. With `rt.Redis` nil (redis off) the same. A type that changes shape gets a new cache name. Metric `cache_requests_total{name,result}` (hit, miss, negative, error).
+
+### Statistics buffer: `redisx.StatBuffer`
+
+`rt.NewStatBuffer` aggregates counters in Redis with `HINCRBY` and writes them
+to the primary MySQL database in batches. Create it once in `app.Setup`; it
+starts immediately and flushes on shutdown.
+
+**StatBuffer is for statistics only** (views, clicks, impressions). Do not use
+it for financial ledgers, balances or other records that require the durability
+of a direct database transaction.
+
+```go
+// app/app.go: mysql.enabled and redis.enabled
+views, err := rt.NewStatBuffer(kitexx.StatBufferOptions{
+    StatBufferOptions: redisx.StatBufferOptions{
+        Name:          "views",
+        FlushInterval: 5 * time.Second, // default 5s
+        Threshold:     1000,            // default 1000 increments
+    },
+})
+if err != nil {
+    return nil, err
+}
+
+// handler or repo
+err = views.Incr(ctx, "item:42")       // +1
+err = views.Add(ctx, "item:42", 3)     // +3; negative values subtract
+```
+
+- A flush runs every `FlushInterval`, when `Threshold` increments have been
+  recorded, and when the active buffer has `FieldThreshold` distinct keys
+  (default 1000). `Flush(ctx)` flushes manually.
+- Before extracting a batch, a flush takes a renewable Redis lease shared by all
+  replicas of the buffer. Only the holder releases it; if the holder dies, the
+  lease expires. A background flush skips when another replica holds the lease.
+  `Flush(ctx)` waits for the lease until `ctx` ends and returns an error if it
+  cannot acquire it.
+- `FlushTimeout` bounds a background flush (default 10s). When a batch with at
+  least `FieldThreshold` keys fails, retries double the timeout, up to eight
+  times `FlushTimeout`. After a failed background flush, the next attempt waits
+  `FlushInterval` (default 5s); consecutive failures double this wait, up to
+  one minute or `FlushInterval`, whichever is longer. A successful flush resets
+  the wait. `Flush(ctx)` and the final flush on shutdown run without this wait.
+- Metrics: `stat_buffer_flush_total{buffer,status}` (`success`, `error`,
+  `skipped`), `stat_buffer_flush_duration_seconds{buffer}` and
+  `stat_buffer_batch_size{buffer}` (number of keys). `buffer` is the configured
+  `Name`; after 100 distinct names, further names are recorded as `other`.
+- A Lua script atomically moves the increments into a pending batch with a
+  unique id. New increments continue to accumulate separately.
+- MySQL records the batch id in `stat_buffer_batches` and adds the increments
+  to `stat_counters` (`buffer_name`, `stat_key`, `value`, `updated_at`) in one
+  transaction. The pending batch is deleted from Redis only after that commit.
+  After a failure or a crash, the same batch is retried and applied once.
+- On shutdown the buffer flushes after service cleanup hooks and before Redis
+  and MySQL close. `Close` allows time based on `FlushTimeout`; the runtime
+  passes its shutdown budget to the buffer. Half of that time is reserved for
+  the final flush: a background flush still running is cancelled, and the final
+  flush retries its pending batch, waiting for another replica if necessary.
+  If that flush fails, the data remains in Redis. `Stop()` cancels an active
+  background flush and leaves the increments in Redis.
+- `buffer_name` is `<service>:<name>`; `b.Name()` returns it. Keys are 1 to 255
+  characters and case-sensitive. With dynamic tenants, include the tenant in
+  the key.
+- Local and dev create the two tables when the buffer is created. In uat and
+  prod, run `kitexx.StatBatchesDDL` and `kitexx.StatCountersDDL` with
+  `--migrate` first. New tables index `(buffer_name, created_at)` for cleanup.
+  Existing tables keep working; to add this index to a table created with the
+  earlier index, run `ALTER TABLE stat_buffer_batches DROP INDEX idx_stat_buffer_batches_created, ADD INDEX idx_stat_buffer_batches_buffer_created (buffer_name, created_at);`
+- `--verify` and takeover mode do not start background flushing. In takeover
+  mode, recorded increments remain in Redis for the deployed service.
+- `stat_buffer_batches` keeps one row per batch. The runtime deletes rows older
+  than `kitexx.StatBufferOptions.BatchRetention` (default 30 days) in chunks of
+  500, starting one to one and a half minutes after the buffer starts and then hourly. A negative
+  `BatchRetention` disables this cleanup. Before deleting, cleanup checks Redis
+  and keeps any batch that is still pending; if Redis cannot be read within
+  3 seconds, it deletes nothing. The database account needs `DELETE` on `stat_buffer_batches`.
+- Redis must persist its data and must not evict these keys for the buffered
+  increments to survive a Redis failure.
+
+To write into your own InnoDB tables, set `Write`. It runs in the same
+transaction that records the batch id and must use only `tx`:
+
+```go
+Write: func(ctx context.Context, tx *gorm.DB, batch redisx.StatBatch) error {
+    for key, delta := range batch.Values {
+        if err := tx.Exec("UPDATE items SET views = views + ? WHERE id = ?", delta, key).Error; err != nil {
+            return err
+        }
+    }
+    return nil
+},
+```
+
+### Sliding window limits: `redisx.SlidingLimiter`
+
+`redisx.SlidingLimiter` limits requests by any combination of dimensions, such
+as tenant and user, account name or resource id. Create it once in `app.Setup`
+(requires `redis.enabled: true`). It is optional and works in addition to the
+existing per-IP fixed-window limits of `hertzx.Guard`.
+
+```go
+limiter, err := redisx.NewSlidingLimiter(rt.Redis, redisx.SlidingLimiterOptions{
+    Name:          "generate",
+    Window:        time.Minute,
+    Limit:         10,
+    FailurePolicy: redisx.FailClosed, // default; or redisx.FailOpen
+})
+if err != nil {
+    return err
+}
+
+// handler or repo
+res, err := limiter.Allow(ctx, kitexx.TenantID(ctx), strconv.FormatInt(uid, 10))
+if err != nil {
+    // Redis failed under fail-closed, or the input or context is invalid.
+    return err
+}
+if !res.Allowed {
+    // Retry after res.RetryAfterSeconds seconds.
+}
+// res.Remaining: requests this key may still make.
+```
+
+- Each accepted request is stored in a Redis sorted set. One Lua script reads
+  the Redis server's `TIME`, removes entries older than `Window`, and records
+  the request if fewer than `Limit` remain. All replicas therefore share one
+  clock and one count. Refused requests are not stored.
+- `Allow` takes one or more dimensions. They are encoded with their lengths, so
+  different combinations remain distinct. Normalize account names (for example
+  trim and lowercase) before using them. Include the tenant when the service
+  serves several tenants.
+- Each call uses one key, `sliding:{<sha256>}`, whose hash tag spreads keys
+  across Redis Cluster slots. The key expires after `Window`. The constructor
+  accepts `*redis.Client`, `*redis.ClusterClient` and other `redis.Scripter`
+  clients.
+- `FailurePolicy`: `redisx.FailClosed` (default) returns an error wrapping
+  `redisx.ErrSlidingLimiterUnavailable` when Redis fails. `redisx.FailOpen`
+  allows the request and returns no error. Both set `res.Degraded`. A nil Redis
+  client is treated the same way. Use fail-closed for login, payments and other
+  sensitive operations. `Timeout` bounds the Redis call (default 150ms).
+  If the caller's context is canceled or reaches its deadline, `Allow` returns
+  that context's error under either policy and does not count a degradation.
+- All replicas must use the same `Name`, `Window` and `Limit` for one limiter.
+  Memory grows with the number of accepted requests per window, so this limiter
+  suits moderate limits per user or resource.
+- Metrics: `sliding_limit_rejected_total{limiter}` and
+  `sliding_limit_degraded_total{limiter,policy}`. `limiter` is the fixed
+  `Name`; dimensions never become labels. After 100 distinct limiter names,
+  further names are recorded as `other`.
+
+HTTP routes use `hertzx.SlidingLimit`. Attach it to a route, or return it from
+`router/*/middleware.go` in a generated service. With `hertzx.SlidingLimitUser`,
+the middleware must run after `hertzx.RequireLogin`:
+
+```go
+mw, err := hertzx.SlidingLimit(limiter, hertzx.SlidingLimitUser)
+if err != nil {
+    return err
+}
+h.POST("/v1/generate", mw, generateHandler)
+
+// A custom dimension, for example a resource id:
+resourceMW, err := hertzx.SlidingLimit(limiter, func(ctx context.Context, c *app.RequestContext) ([]string, error) {
+    return []string{kitexx.TenantID(ctx), c.Param("id")}, nil
+})
+```
+
+`hertzx.SlidingLimitUser` uses the verified tenant, realm and user, and answers
+401 without a login. With dynamic tenants, a request without a tenant answers
+500 and logs an error: the tenant middleware is missing or runs too late.
+A key function error or an empty key answers 400. Over the
+limit is 429 with code 1008 and `Retry-After`; fail-closed is 503 with code 5001.
+Responses carry `X-RateLimit-Limit` and `X-RateLimit-Remaining` when Redis
+answered; with chained limiters these headers describe the last limiter that
+ran. `hertzx.SlidingLimitResult(c)` returns that decision to the handler.
+When the request context is canceled, the middleware stops the request with
+status 499; a deadline still answers 503. A 429 rejection logs a warning with
+the limiter name, route pattern and `Retry-After`, at most once every ten
+seconds per limiter. Every rejection is still counted in the metrics.
 
 ### Events with `kafkax`
 
@@ -620,6 +931,115 @@ service's root prefix and paginates automatically up to `limit` (default 1000). 
 credentials are the SeaweedFS admin identity in `app-datasources`
 (S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY); production gets an identity of
 its own with access to that bucket only.
+
+#### Multipart uploads, object headers and ranges
+
+```go
+opts := []s3x.PutOption{
+    s3x.WithCacheControl("public, max-age=31536000, immutable"),
+    s3x.WithContentDisposition(`attachment; filename="video.mp4"`),
+    s3x.WithMetadata(map[string]string{"owner": "42"}),
+}
+err := rt.S3.PutBytes(ctx, "video/42/cover.jpg", data, "image/jpeg", opts...)
+// Put and PresignPut take the same optional arguments.
+// With PutOption values, use PresignPutRequest: it returns the signed headers
+// the client must send. PresignPut returns only the URL.
+upload, err := rt.S3.PresignPutRequest(ctx, "video/42/cover.jpg", "image/jpeg", 5*time.Minute, opts...)
+
+id, err := rt.S3.InitMultipart(ctx, "video/42/file.mp4", "video/mp4", opts...)
+partURL, err := rt.S3.PresignUploadPart(ctx, "video/42/file.mp4", id, 1, 15*time.Minute)
+// The client PUTs the part and keeps the response's ETag.
+// To resume, list the parts already uploaded.
+parts, err := rt.S3.ListParts(ctx, "video/42/file.mp4", id)
+obj, err := rt.S3.CompleteMultipart(ctx, "video/42/file.mp4", id, parts)
+// Or discard an unfinished upload:
+err = rt.S3.AbortMultipart(ctx, "video/42/file.mp4", id)
+
+body, info, err := rt.S3.RangeGet(ctx, "video/42/file.mp4", 0, 1023) // inclusive; end -1 reads to the end
+```
+
+Part numbers are 1 to 10000. On Amazon S3 every part except the last must be
+at least 5 MiB. Store the upload id on the server together with the key and the
+user, and check that record before signing, listing, completing or aborting.
+For browser uploads, the bucket's CORS rules must allow PUT and expose the
+`ETag` header. Configure a bucket lifecycle rule to remove abandoned uploads.
+`AbortMultipart` succeeds when the upload no longer exists. The object returned
+by `CompleteMultipart` contains the key and ETag; use `Stat` for its size.
+
+`Get`, `RangeGet` and `Stat` return the stored headers and metadata. Keys with
+`.` or `..` segments are refused by every operation. SeaweedFS 3.80 does not
+retain `Cache-Control` and `Content-Disposition` set on multipart uploads;
+single uploads retain them.
+
+#### Signed CDN lines
+
+```yaml
+s3:
+  cdn:
+    lines:
+      - name: main
+        base_url: https://cdn.example.com
+        mode: path                 # query (default) or path
+        secret_env: CDN_SIGNING_SECRET
+        weight: 3                  # default 1; 0 disables the line
+        regions: [cn]              # empty: every region
+      - name: backup
+        base_url: https://cdn-backup.example.com
+        mode: query
+        secret_env: CDN_BACKUP_SIGNING_SECRET
+        backup: true
+```
+
+```go
+dir := s3x.WithDirectory("video/42") // what a path line authorizes; query lines sign the object
+u, err := rt.S3.SignedURL("video/42/master.m3u8", "cn", 10*time.Minute, dir)
+// u.URL, u.Line
+all, err := rt.S3.SignedURLs("video/42/master.m3u8", "cn", 10*time.Minute, dir) // selected line, then alternatives
+key, err := rt.S3.CDN().Verify(r.URL.RequestURI())                              // at the origin: full key
+```
+
+`s3.cdn` works with both `static` and `platform` sources. Lines serve the
+private bucket; set `public: true` on a line in front of the public bucket and
+use `rt.S3.Public()`. The secret (at least 16 bytes) comes from `secret_env` or
+`secret`. Every line must point to the same bucket: the URL contains the
+service prefix and the key.
+The HMAC signature covers neither the host nor the base path. Primary and
+backup lines that serve the same content may share a secret; lines that serve
+different content must use different secrets.
+
+`CDN.Sign` returns the first URL of `CDN.SignAll`. A line that cannot sign the
+object (a path line for an object directly under the service prefix) is skipped
+when another line can. A path line that only lacks the directory is not
+skipped: the call fails with `s3x.ErrDirectoryRequired` and names the line, so
+that a forgotten `WithDirectory` does not send every request to the backup
+line.
+
+Lines that name the requested region are preferred over lines without regions.
+Among them the service chooses a primary line by weight. Backup lines are used
+when no primary line is available. The server does not probe CDN health;
+`SignedURLs` gives the client alternatives for failover.
+
+A path-signed URL is
+`<base_url>/_signed/<expires>.<depth>.<hmac>/<prefix>/<directory>/<file>`.
+It authorizes the directory named with `s3x.WithDirectory("video/42")`, which
+a path line requires and which must contain the object, so relative HLS
+playlists and segments inherit the token. Path signing refuses to authorize the whole service prefix;
+use query signing for an object directly under it. A query-signed URL
+authorizes exactly one object.
+
+The CDN edge or the origin must verify the signature before serving content,
+and the edge must remove `/_signed/<token>` when fetching from the origin.
+`s3x.VerifyPathSignature` and `s3x.VerifyQuerySignature` verify with an
+`s3x.HMACConfig`. The HMAC-SHA256 input is the sequence
+`devkit-s3x-v1`, mode (`path` or `query`), service prefix, scope, expiry, each
+encoded as `<byte length>:<value>`; the scope is the full directory without a
+trailing slash for path signing and the full object key for query signing, and
+the expiry is Unix seconds. Verification refuses query parameters that are not
+part of the signature. Path signatures refuse every query parameter by default;
+`s3x.HMACConfig.AllowedPathQuery` lists harmless parameter names to accept.
+Configure the CDN not to serve cached private
+content before verifying the token. For a provider's own scheme, implement
+`s3x.LineSigner` and call `rt.S3.SignWith`, or build `s3x.NewCDN`.
 
 ### External APIs with `httpx`
 
@@ -968,6 +1388,7 @@ Every record and span carries `version`: `log.version` from the configuration, e
 ```yaml
 auth:
   enabled: true
+  issuer: shop                               # required: the same in the authentication service, gateways and RPC services
   private_key: "${AUTH_JWT_PRIVATE_KEY}"     # the authentication service only: Ed25519 seed (base64), signs EdDSA tokens
   public_keys: ["${AUTH_JWT_PUBLIC_KEY}"]    # gateways: verifying keys (not secret); two while rotating
   # secret: "${AUTH_JWT_SECRET}"             # the legacy shared HS256 key: only while migrating; set, HS256 is signed / accepted
@@ -984,6 +1405,29 @@ github.com/devkit-infra/devkit-common/cmd/authkey@latest` makes a pair. The lega
 shared HS256 `secret` is for the migration: a gateway with both accepts both;
 once the last HS256 token has expired (access_ttl) remove it everywhere.
 Refresh tokens are not JWTs, so the switch logs nobody out.
+
+**Required identity settings (devkit-common v0.86.0)**: there is no default
+issuer for user tokens. When `auth.enabled` is true, `auth.issuer` is required;
+when `identity.mode` is `log` or `enforce`, `identity.issuer` is required. Use
+the same value in the authentication service, gateways and RPC services. An
+empty value takes `AUTH_JWT_ISSUER`. Surrounding whitespace is removed from
+configured issuer values and from the environment variable. When `service_identity.mode` is `log` or
+`enforce`, `service_identity.dir` and `service_identity.audience` are required;
+empty values take `SERVICE_IDENTITY_DIR` and `SERVICE_IDENTITY_AUDIENCE`.
+Explicit configuration wins over these environment variables. Disabled
+features need none of them. The cluster issuer `service_identity.issuer`
+keeps its Kubernetes default.
+
+Before upgrading to v0.86.0, set these values in every environment's
+configuration or in the deployment environment. This includes deployments
+that enable checks only through `IDENTITY_CHECK` or `SERVICE_IDENTITY`:
+`kitexx.NewRuntime` fails at start when a required value is missing.
+Callers that send a service token need `service_identity.dir` (or
+`SERVICE_IDENTITY_DIR`) even when their own service identity check is off;
+without a directory they send no token. To preserve existing tokens and
+mounts, explicitly configure the previous values (`sportsbook`,
+`sportsbook-rpc`, `/var/run/secrets/sportsbook`). Changing the issuer
+invalidates previously issued access tokens.
 
 **The login a call claims, checked downstream (`identity:`)**: a gateway
 puts the login (uid, realm, session) into the call chain's metainfo, which
@@ -1034,8 +1478,8 @@ method in the rules of every conf profile.
 **Service identity (`service_identity:`)**: the caller's service name that
 callers: matches is written by the caller in the TTHeader, so it can be
 forged. Every pod mounts a projected token the cluster signs for its own
-ServiceAccount (audience `sportsbook-rpc`, by default
-`/var/run/secrets/sportsbook/rpc-token`, beside `api-token` and `ca.crt` to
+ServiceAccount (audience `service_identity.audience`, stored as
+`<service_identity.dir>/rpc-token`, beside `api-token` and `ca.crt` to
 read the cluster's keys); the client attaches it to every call (one hop)
 and the server checks it locally against the cluster's OIDC keys:
 signature, issuer, audience, expiry, an allowed namespace, and a
@@ -1073,6 +1517,77 @@ request field. Authorization (what a principal may do) is not here.
 
 A back-office gateway records who did what: `hertzx.Audit(h, openAPI, sink)` (installed after RequireLogin in app.Setup) produces one `AuditEntry` per audited operation, whatever its outcome: time, realm and uid, the operation's title from the IDL, method, path, permission point, the request body and the response body, each as JSON with secret-looking keys redacted at any depth, arrays included (password, token, key, card, ID numbers, bank accounts...; a form body is redacted the same way, any other body is not recorded, only its size; since v0.82.0 JSON that does not parse is such a body and no longer read as a form: a body that starts with `{`, `[` or `"`, or one of whose keys does not look like a field name, keeps only its size, because a key is never redacted and a broken body's fragments, secrets included, became keys; and the 1001 `msg` of `hertzx.Bind` no longer carries the excerpt of the body the JSON decoder prints after its reason, which went into the answer and from there into the entry) and at most 4 KiB, cut at a character boundary and ended with `hertzx.AuditTruncated`, HTTP status and business code, trace id, client IP, user agent and the device id the client sent (`X-Device-Id`, through the Client middleware), duration. Which operations: `// @audit` on the IDL method always (a login), `// @noaudit` never, otherwise every operation with a permission point that is not a `.view`. Handlers write nothing. The sink decides where entries go; `hertzx.NewAsyncSink(store)` turns a batch store (an RPC to the account service, a table) into a sink that never blocks a request: a queue of 1000, flushed every second or 100 entries, one retry of the batch and then entry by entry (one refused entry does not lose the others; three refusals in a row mean the store is down and drop the rest of the batch at once, reason `store_down`), drops logged and counted in `audit_entries_dropped_total{reason}`; close it with kitexx.OnShutdown so the queue is flushed.
 
+### Liveness and readiness probes
+
+The metrics listener (`metrics.enabled: true`, port 9091 unless `metrics.addr`
+says otherwise) serves `/healthz` and `/readyz`, for an RPC service and for an
+HTTP service alike. The service's own port (`service.addr`) does not: a
+gateway's public port never answers with the state of its dependencies, and a
+service that has routes of these names keeps them. Without
+`metrics.enabled` there are no probe endpoints.
+
+- `/healthz` reports liveness and never contacts external services. It returns
+  200 during startup, while serving and while shutting down, until every
+  shutdown hook has finished.
+- `/readyz` reports readiness. It returns 503 before the server is listening
+  and registered, and from the moment a termination signal arrives. In between,
+  it checks the enabled MySQL, Redis and Kafka concurrently; all checks share
+  a 500ms timeout. A MySQL or Redis failure returns 503.
+- Kafka is checked too, but by default a Kafka failure only marks it
+  `degraded` in the response, and the service stays ready. Set
+  `kafka.critical: true` when the service cannot serve without Kafka: then a
+  Kafka failure returns 503.
+
+`rt.Health()` is the lifecycle state behind both probes; `hertzx` reports to
+it when the HTTP server listens and when it begins to stop.
+`metricsx.SetProbeHandlers` connects that state to the metrics listener
+without making `metricsx` depend on `kitexx`.
+
+On shutdown, readiness fails before deregistration. The service then keeps
+serving for `shutdown.deregister_wait`, with or without Nacos, and even if deregistration fails. The metrics port
+closes after all other shutdown hooks.
+
+```yaml
+kafka:
+  enabled: true
+  critical: false   # true: /readyz returns 503 when Kafka does not answer
+```
+
+Kubernetes example. It is the same for an RPC service and an HTTP service: the
+probes point at the metrics port, never at `service.addr`, where these paths
+are not served:
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 60
+  containers:
+    - name: order
+      ports:
+        - name: metrics
+          containerPort: 9091
+      startupProbe:
+        httpGet:
+          path: /readyz
+          port: metrics
+        periodSeconds: 5
+        timeoutSeconds: 2
+        failureThreshold: 60
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: metrics
+        periodSeconds: 10
+        timeoutSeconds: 2
+        failureThreshold: 3
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: metrics
+        periodSeconds: 2
+        timeoutSeconds: 1
+        failureThreshold: 1
+```
+
 ### Metrics with `metricsx`
 
 ```yaml
@@ -1082,7 +1597,7 @@ metrics:
 ```
 
 Nothing to write: with `metrics.enabled` the framework serves `/metrics`
-(and `/healthz`) on that port, apart from the service's own port so that it
+(and `/healthz`, `/readyz`) on that port, apart from the service's own port so that it
 is never reachable through the ingress, and records
 
 - `rpc_server_requests_total{rpc_service, rpc_method, code}` and
@@ -1102,6 +1617,12 @@ is never reachable through the ingress, and records
 - `http_server_requests_total{http_method, http_route, status}` /
   `http_server_duration_seconds` (Hertz): the route is the IDL pattern,
   never the raw path; a request that matched no route is `unmatched`
+- `sliding_limit_rejected_total{limiter}` and
+  `sliding_limit_degraded_total{limiter,policy}`: requests refused by
+  `redisx.SlidingLimiter`, and decisions made while Redis was unavailable
+- `stat_buffer_flush_total{buffer,status}`,
+  `stat_buffer_flush_duration_seconds{buffer}` and
+  `stat_buffer_batch_size{buffer}`: flushes of `redisx.StatBuffer`
 - `go_sql_*` (the MySQL pool, by database), `redis_commands_total{cmd,
   status}` / `redis_command_duration_seconds`, `kafka_events_published_total`,
   `kafka_events_handled_total{topic, result}` (`ok`, `retried`, `dlq`),

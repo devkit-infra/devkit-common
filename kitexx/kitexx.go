@@ -18,6 +18,7 @@ import (
 	"github.com/bytedance/gopkg/cloud/metainfo"
 	"github.com/cloudwego/kitex/client"
 	"github.com/cloudwego/kitex/pkg/endpoint"
+	"github.com/cloudwego/kitex/pkg/registry"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 	"github.com/cloudwego/kitex/pkg/transmeta"
 	"github.com/cloudwego/kitex/server"
@@ -173,8 +174,9 @@ type Config struct {
 	// Shutdown tunes the graceful stop. Both values accept "3s"-style durations.
 	Shutdown struct {
 		// DeregisterWait is how long to keep serving after leaving Nacos, so
-		// callers can notice before the listener closes. Default 3s; only
-		// applies when the registry is enabled. Set 0s to turn it off.
+		// callers and load balancers can notice before the listener closes.
+		// Default 3s; applies whether or not the registry is enabled. Set 0s
+		// to turn it off.
 		DeregisterWait *config.Duration `yaml:"deregister_wait"`
 		// DrainTimeout is how long in-flight requests get to finish once the
 		// listener is closed. Default 15s (Kitex's own default is 5s). Keep
@@ -250,16 +252,21 @@ func (rt *Runtime) Options() ([]server.Option, error) {
 	}
 	opts = append(opts, connectionLimit(cfg.Limits)...)
 	zlog.Info("limits on", zlog.Int("max_in_flight", int64(cfg.Limits.inFlight())), zlog.Int("max_qps", int64(cfg.Limits.MaxQPS)), zlog.Int("max_connections", int64(cfg.Limits.connections())))
+	var reg registry.Registry = registry.NoopRegistry
 	if !cfg.RegistryDisabled {
 		cli, advertise, err := Registration(cfg, addr.Port)
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, server.WithRegistry(&delayedRegistry{
-			Registry: newNacosRegistry(cli, advertise),
-			wait:     DeregisterWait(cfg),
-		}))
+		reg = newNacosRegistry(cli, advertise)
 	}
+	// Also without Nacos: Kubernetes and other load balancers need the same
+	// time to notice that /readyz now fails.
+	opts = append(opts, server.WithRegistry(&delayedRegistry{
+		Registry: reg,
+		wait:     DeregisterWait(cfg),
+		health:   rt.Health(),
+	}))
 	return opts, nil
 }
 
@@ -384,6 +391,10 @@ func ClientOptions(cfg Config) ([]client.Option, error) {
 	if err := cfg.RPCClient.validate(); err != nil {
 		return nil, err
 	}
+	sid, _ := takeoverIdentity(cfg, takeover())
+	if err := sid.validate(); err != nil {
+		return nil, err
+	}
 	opts := append([]client.Option{
 		client.WithTransportProtocol(transport.TTHeader),
 		client.WithMetaHandler(transmeta.ClientTTHeaderHandler),
@@ -426,7 +437,9 @@ func ClientOptions(cfg Config) ([]client.Option, error) {
 // gives in-flight requests up to drain_timeout. Only after all of that does
 // svr.Run return, which is when the OnShutdown hooks run.
 func (rt *Runtime) Run(svr server.Server) error {
+	health := rt.Health()
 	abort := func(msg string, err error) error {
+		health.BeginShutdown()
 		zlog.Error(msg, zlog.Err(err))
 		RunShutdownHooks()
 		nacosCloseShared()
@@ -436,7 +449,7 @@ func (rt *Runtime) Run(svr server.Server) error {
 	if err := rt.checkIdempotencyStore(svr.GetServiceInfos()); err != nil {
 		return abort("cannot start", err)
 	}
-	ctx, stop := SignalContext(context.Background())
+	ctx, stop := signalContext(context.Background(), health.BeginShutdown)
 	defer stop()
 	// The dependency gate (idldeps.go): the services this one calls must be
 	// there, at the IDL generation this release was built against, before
@@ -459,14 +472,31 @@ func (rt *Runtime) Run(svr server.Server) error {
 		return abort("stopped before starting", ctx.Err())
 	}
 	stop()
-	return Run(svr, rt.Config)
+	if health.Draining() {
+		return abort("stopped before starting", context.Canceled)
+	}
+	return runServer(svr, rt.Config, health)
 }
 
 // Run is Runtime.Run for a service without event subscriptions.
 func Run(svr server.Server, cfg Config) error {
+	return runServer(svr, cfg, processHealth())
+}
+
+func runServer(svr server.Server, cfg Config, health *Health) error {
 	defer zlog.Sync()
 	zlog.Info("server starting", zlog.Str("addr", normalizeAddr(cfg.Service.Addr)), zlog.Bool("registry", !cfg.RegistryDisabled))
+	health.mu.Lock()
+	health.rpcServer = svr
+	health.signalReceived = false
+	health.mu.Unlock()
+	stopWatching := watchTermination(health)
 	err := svr.Run()
+	stopWatching()
+	health.mu.Lock()
+	health.rpcServer = nil
+	health.mu.Unlock()
+	health.BeginShutdown()
 	RunShutdownHooks()
 	nacosCloseShared()
 	if err != nil {

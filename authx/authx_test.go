@@ -20,7 +20,7 @@ func setup(t *testing.T) (*Issuer, *Verifier, *miniredis.Miniredis) {
 	srv := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
 	t.Cleanup(func() { rdb.Close() })
-	cfg := Config{Enabled: true, Secret: "0123456789abcdef0123456789abcdef", AccessTTL: config.Duration(time.Hour)}
+	cfg := Config{Enabled: true, Issuer: "shop", Secret: "0123456789abcdef0123456789abcdef", AccessTTL: config.Duration(time.Hour)}
 	iss, err := NewIssuer(cfg, rdb)
 	if err != nil {
 		t.Fatal(err)
@@ -115,13 +115,13 @@ func TestSingleSessionAndRealm(t *testing.T) {
 	if BearerToken("Bearer abc") != "abc" || BearerToken("Basic x") != "" {
 		t.Error("BearerToken")
 	}
-	if err := (Config{Enabled: true, Secret: "short"}).Validate(false); err == nil {
+	if err := (Config{Enabled: true, Issuer: "shop", Secret: "short"}).Validate(false); err == nil {
 		t.Error("short secret accepted")
 	}
 }
 
 func TestGatewayRealm(t *testing.T) {
-	c := Config{Enabled: true, Secret: strings.Repeat("s", 32)}
+	c := Config{Enabled: true, Issuer: "shop", Secret: strings.Repeat("s", 32)}
 	for _, r := range []Realm{RealmMember, RealmAdmin, RealmAgent, "finance_admin", "ops2"} {
 		c.Realm = r
 		if err := c.Validate(true); err != nil {
@@ -163,19 +163,19 @@ func TestEdDSA(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := "0123456789abcdef0123456789abcdef"
-	legacy, err := NewIssuer(Config{Enabled: true, Secret: secret}, rdb)
+	legacy, err := NewIssuer(Config{Enabled: true, Issuer: "shop", Secret: secret}, rdb)
 	if err != nil {
 		t.Fatal(err)
 	}
-	iss, err := NewIssuer(Config{Enabled: true, PrivateKey: priv, Secret: secret}, rdb)
+	iss, err := NewIssuer(Config{Enabled: true, Issuer: "shop", PrivateKey: priv, Secret: secret}, rdb)
 	if err != nil {
 		t.Fatal(err)
 	}
-	both, err := NewVerifier(Config{Enabled: true, Realm: RealmMember, PublicKeys: []string{pub}, Secret: secret}, rdb)
+	both, err := NewVerifier(Config{Enabled: true, Issuer: "shop", Realm: RealmMember, PublicKeys: []string{pub}, Secret: secret}, rdb)
 	if err != nil {
 		t.Fatal(err)
 	}
-	only, err := NewVerifier(Config{Enabled: true, Realm: RealmMember, PublicKeys: []string{"", pub}}, rdb)
+	only, err := NewVerifier(Config{Enabled: true, Issuer: "shop", Realm: RealmMember, PublicKeys: []string{"", pub}}, rdb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,20 +206,20 @@ func TestEdDSA(t *testing.T) {
 	// alg confusion: HS256 with the public key bytes as the secret
 	pubRaw, _ := base64.StdEncoding.DecodeString(pub)
 	forged, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, claims{RegisteredClaims: jwt.RegisteredClaims{
-		Issuer: "sportsbook", Subject: "1", ID: "x", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))}, Realm: RealmMember, SID: "s"}).SignedString(pubRaw)
+		Issuer: "shop", Subject: "1", ID: "x", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))}, Realm: RealmMember, SID: "s"}).SignedString(pubRaw)
 	if _, err := only.Verify(ctx, forged); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("alg confusion accepted: %v", err)
 	}
 	// another key, and an unknown kid
 	otherPriv, _, _ := GenerateKey()
-	stranger, _ := NewIssuer(Config{Enabled: true, PrivateKey: otherPriv}, rdb)
+	stranger, _ := NewIssuer(Config{Enabled: true, Issuer: "shop", PrivateKey: otherPriv}, rdb)
 	foreign, _ := stranger.Login(ctx, RealmMember, 9)
 	if _, err := only.Verify(ctx, foreign.AccessToken); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("a key the gateway does not list: %v", err)
 	}
 	seed, _ := base64.StdEncoding.DecodeString(otherPriv)
 	tok := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims{RegisteredClaims: jwt.RegisteredClaims{
-		Issuer: "sportsbook", Subject: "1", ID: "y", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))}, Realm: RealmMember, SID: "s"})
+		Issuer: "shop", Subject: "1", ID: "y", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))}, Realm: RealmMember, SID: "s"})
 	tok.Header["kid"] = KeyID(ed25519.PublicKey(pubRaw)) // claims the trusted key's id, signed with another
 	spoofed, _ := tok.SignedString(ed25519.NewKeyFromSeed(seed))
 	if _, err := only.Verify(ctx, spoofed); !errors.Is(err, ErrInvalidToken) {
@@ -231,11 +231,11 @@ func TestEdDSA(t *testing.T) {
 		cfg      Config
 		verifier bool
 	}{
-		"gateway without keys": {Config{Enabled: true, Realm: RealmMember}, true},
-		"issuer without keys":  {Config{Enabled: true, PublicKeys: []string{pub}}, false},
-		"bad private key":      {Config{Enabled: true, PrivateKey: "bm90LWEta2V5"}, false},
-		"bad public key":       {Config{Enabled: true, Realm: RealmMember, PublicKeys: []string{"bm90LWEta2V5"}}, true},
-		"short secret":         {Config{Enabled: true, Realm: RealmMember, PublicKeys: []string{pub}, Secret: "short"}, true},
+		"gateway without keys": {Config{Enabled: true, Issuer: "shop", Realm: RealmMember}, true},
+		"issuer without keys":  {Config{Enabled: true, Issuer: "shop", PublicKeys: []string{pub}}, false},
+		"bad private key":      {Config{Enabled: true, Issuer: "shop", PrivateKey: "bm90LWEta2V5"}, false},
+		"bad public key":       {Config{Enabled: true, Issuer: "shop", Realm: RealmMember, PublicKeys: []string{"bm90LWEta2V5"}}, true},
+		"short secret":         {Config{Enabled: true, Issuer: "shop", Realm: RealmMember, PublicKeys: []string{pub}, Secret: "short"}, true},
 	} {
 		if err := c.cfg.Validate(c.verifier); err == nil {
 			t.Errorf("%s: accepted", name)

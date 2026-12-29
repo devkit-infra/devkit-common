@@ -51,7 +51,7 @@ kitexx.Run(svr, cfg.Config)
 
 ### `kitexx` 为服务提供了什么
 
-- **优雅退出。** 收到 SIGINT/SIGTERM（及未被忽略的 SIGHUP）后，服务先从 Nacos 注销，继续服务 `shutdown.deregister_wait`（默认 3 秒）让调用方刷新实例列表，然后关闭监听，给在途请求最多 `shutdown.drain_timeout`（默认 15 秒），最后按显式阶段（入口监听 → Kafka 消费者、延时任务、outbox 转发器等后台工作者 → 服务的 `OnShutdown` 钩子 → 框架基础设施与 trace 刷盘）带单钩子和总预算时限执行清理。`deregister_wait + drain_timeout` 加清理余量应小于平台的强杀超时（Kubernetes 默认 30 秒）。
+- **优雅退出。** 收到 SIGINT/SIGTERM（及未被忽略的 SIGHUP）后，服务先从 Nacos 注销，继续服务 `shutdown.deregister_wait`（默认 3 秒，未启用 Nacos 时同样等待）让调用方刷新实例列表，然后关闭监听，给在途请求最多 `shutdown.drain_timeout`（默认 15 秒），最后按显式阶段（入口监听 → Kafka 消费者、延时任务、outbox 转发器等后台工作者 → 服务的 `OnShutdown` 钩子 → 框架基础设施与 trace 刷盘）带单钩子和总预算时限执行清理。`deregister_wait + drain_timeout` 加清理余量应小于平台的强杀超时（Kubernetes 默认 30 秒）。
 - **统一的日志格式。** Kitex 内部日志和你的日志一样走 zlog（带 `logger=kitex`，`caller` 是 Kitex 里打日志的那一行），handler 的 panic 是一条记录，堆栈放在 `stack` 字段里，JSON 日志采集不会被破坏。
 - **跟随请求的 `trace_id`。** 服务端中间件取调用方传来的 `trace_id`，没有就生成一个，写进这次请求的每一条日志（`zlog.Ctx(ctx)`）；`ClientOptions`（TTHeader 传输）会把它继续传给本服务调用的其他服务，采集系统里用一个 id 就能看到整条调用链。请求日志里还会记录调用方是谁（`from`）。
 - **链路追踪（OpenTelemetry）。** 配置里写上 `otel.endpoint`（OTLP gRPC 采集端，比如 Tempo 的 4317 端口），每个 RPC 就自动有一个服务端 span，本服务调用别人时有一个客户端 span，W3C `traceparent` 随 TTHeader 传给被调方，所以 Grafana 里能看到整条调用链的瀑布图。这时日志里的 `trace_id` **就是** span 的 trace id，Loki 和 Tempo 用同一个 id 互跳。只带 `trace_id` 不带 `traceparent` 的老调用方也能续上同一条 trace。`endpoint` 留空（通常是 `"${OTEL_EXPORTER_OTLP_ENDPOINT}"` 没有设置）时一切照旧：不记录 span，`trace_id` 还是原来的生成和传递方式。服务退出时会把没发完的 span 发出去。
@@ -218,10 +218,25 @@ mysql:
   在别的事务里面调用时只跑一次，因为死锁连外层事务一起回滚了。
 - `rt` 属于框架：服务从里面取，不往里加。
 
+### 只读从库：`rt.ReadDB`
+
+报表、大列表和允许复制延迟的导出使用 `rt.ReadDB`。写入、事务以及必须读取最新数据的查询使用 `rt.DB`。
+
+```yaml
+mysql:
+  enabled: true
+  read_addr: "${MYSQL_READ_ADDR:-}"
+  read_max_open: 20
+  read_max_idle: 5
+  read_conn_max_lifetime: 30m
+```
+
+`read_addr` 适用于所有 `mysql.source`。从库使用主库解析出的数据库、账号和连接参数，并拥有独立的连接池，池大小不受主库连接池配置影响。`read_addr` 为空时，`rt.ReadDB` 与 `rt.DB` 是同一个句柄。设置后，从库的每个连接都是只读的（`transaction_read_only`），通过 `rt.ReadDB` 写入会返回错误。启动时从库不可用，服务不会启动；运行中从库故障时，查询返回错误，不会转到主库。停机时关闭两个连接池；共用同一个句柄时只关闭一次。如需更强的保障，可为从库配置只有读权限的账号。
+
 ### 表结构在模型里：`rt.AutoMigrate`
 
 **表结构写在项目 `lib/model/mysql` 里，一张表一个 Go 结构体；拥有这张表的服务在启动时把表补到和结构体一致。**
-业务表不写 SQL 迁移文件，repo 里不写 `CREATE TABLE`：
+默认情况下，业务表不需要 SQL 迁移文件，repo 里不写 `CREATE TABLE`；需要手写 SQL 的变更见[显式 SQL 迁移](#显式-sql-迁移---migrate)：
 
 ```go
 // app/app.go
@@ -252,7 +267,7 @@ GORM，GORM 改之前还会逐列再比一遍。字段没有显式 `type:` 直�
 
 它**故意不做**、必须由人来做的改动：删字段或改字段名（GORM 只加不删，改名会变成旧列旁边多一列）；收窄类型（varchar 变短、
 整数变小或有符号变无符号、decimal 位数变少、text 变 varchar：服务拒绝启动并指出是哪一列，因为 ALTER 可能截断或拒绝已有数据）；
-需要回填数据的变更。这些走人工迁移，和管数据库的人商量。
+需要回填数据的变更。这些走人工迁移，和管数据库的人商量，用 `--migrate` 执行。
 
 在哪开着：`local` 和 `dev` 开，表结构跟着代码走；`uat` 和 `prod` 关，只打印差异，由发布流程把迁移当独立一步跑。
 `mysql.auto_migrate: true|false` 可覆盖。`--verify` 下什么都不做。接管模式（`devkit takeover`）下不管怎么配都不改表：本机实例连的是共享的 dev 库，本地模型里可能有没推送的改动，所以只打印差异（推送模型、发布服务后 dev 的表自然跟上）。一张表只由一个服务迁移（它所属的领域），别的服务只读。
@@ -262,6 +277,90 @@ GORM，GORM 改之前还会逐列再比一遍。字段没有显式 `type:` 直�
 
 测试：`testx.New(t, "ser-bet", testx.WithMySQL(""), testx.WithModels(mysql.Bet{}))`，一个空库（同一进程的测试依次复用，每个测试开始前清空），框架表和本服务的表都在，
 哪里都没有 SQL 迁移。
+
+### 显式 SQL 迁移：`--migrate`
+
+`--migrate` 在发布前执行带版本号的 SQL 文件，执行完退出。服务正常启动时不会执行这些文件。
+该命令在 `kitexx.NewRuntime` 和 `app.Setup` 之前运行，只打开本服务的 MySQL 数据库。
+它按运行时相同的规则解析 `mysql.source` 的 `static`、`platform` 和 `service`：
+`platform` 和 `service` 还会从 Nacos 读取 `infra.yaml`，`platform` 会读取平台的数据源表。
+
+如果 `mysql.source` 为 `service`，但尚未配置服务自己的数据库，
+`--migrate`、`--migrate-baseline` 和 `--migrate-resolve` 会在连接数据库前拒绝执行。
+请配置服务自己的数据库；如果服务需要迁移共享租户数据库，请显式设置：
+
+```yaml
+mysql:
+  source: platform
+```
+
+过渡期间，服务正常启动时仍会回退到共享租户数据库。
+
+```sh
+./order --migrate
+./order --migrate --migrate-dir=/app/migrations
+./order --migrate --migrate-lock-timeout=2m
+./order --migrate-baseline=3
+./order --migrate-resolve=4:applied
+./order --migrate-resolve=4:retry
+```
+
+| 参数 | 含义 |
+|------|------|
+| `--migrate` | 执行所有待执行的迁移后退出 |
+| `--migrate-dir=<dir>` | 迁移文件目录；默认依次查找 `./migrations`、可执行文件旁的 `migrations`、可执行文件相对路径 `../migrations` |
+| `--migrate-lock-timeout=<duration>` | 等待同一数据库其他迁移的时长；默认 `60s` |
+| `--migrate-baseline=<version>` | 将截至该版本的迁移记录为已执行，不执行 SQL，然后退出 |
+| `--migrate-resolve=<version>:applied` | 检查并手动完成处于 dirty 状态的迁移后，将其标记为已执行并退出 |
+| `--migrate-resolve=<version>:retry` | 手动撤销 dirty 迁移已产生的部分变更后，将其标记为待执行并退出 |
+
+文件命名为 `<version>_<description>.up.sql`，例如 `000001_init.up.sql`，与
+`testx.WithMySQL(dir)` 读取的是同一批文件。版本号是正整数，按数值顺序执行，允许有间隔。
+一个文件可以包含多条以分号分隔的语句，不支持 MySQL 客户端的 `DELIMITER` 命令。
+加载文件时，执行器会在连接数据库前拒绝空文件、仅含注释的文件、使用 `DELIMITER` 的文件，以及字符串或标识符引号未闭合的文件。
+`/*!40101 ... */` 这类 MySQL 可执行注释会保留并发送给 MySQL。
+字符串和带引号的标识符中的注释符号及 `DELIMITER` 文本按内容本身处理。
+`*.down.sql` 文件不会被执行。迁移执行后不要修改或删除文件：执行器会比较 SHA-256 校验和，
+遇到已修改、缺失或顺序错乱的文件会拒绝执行。
+
+`testx.WithMySQL(dir)` 同样按数值版本顺序执行带版本号的文件，
+并继续支持没有数字版本号的旧测试文件名。
+
+如果迁移目录不存在或不包含 `*.up.sql` 文件，所有迁移命令（包括设置基线和恢复操作）
+都会在连接数据库前报错退出。服务正常启动时不会读取该目录。
+
+迁移历史属于服务自己。共用一个数据库的服务（`mysql.source: platform`）各有自己的 `migrations` 目录，
+只迁移自己拥有的表；版本、dirty 状态和锁都按服务（`service.name`）分开，一个服务的迁移不会挡住别的服务，
+也不会让别的服务失败。两张记录表是共用的，带 `service` 列。
+
+执行器在整条命令期间使用同一个专用连接持有 MySQL `GET_LOCK`，每个服务在每个数据库里一把锁。
+`schema_migrations` 每个服务一行，保留 `version` 和 `dirty` 字段，`--verify` 读取本服务的那一行。
+独立的 `schema_migrations_audit` 表记录每次尝试的服务、版本、文件、SHA-256 `checksum`、
+`duration_ms`、`executor`、状态和错误。执行人默认为操作系统用户和主机名；
+可设置 `MIGRATION_EXECUTOR` 标明流水线或发布。迁移账号需要有创建和修改本服务数据表的权限，
+包括这两张表。
+
+如果数据库中已有其他迁移工具的记录（`schema_migrations`、`flyway_schema_history`、
+`goose_db_version` 或 Liquibase 的 `DATABASECHANGELOG`），执行器会停止，不做任何更改。
+确认该数据库已经包含哪些迁移后，运行 `--migrate-baseline=<version>`。
+当 `schema_migrations` 中有其他工具的记录时（没有 `service` 列的表，golang-migrate 就是这样记的），
+基线版本必须与其版本一致；设置基线时会补上这一列，这条记录归本服务。
+由 `rt.AutoMigrate` 建表的数据库也可以用同样的方式设置基线。
+
+数据库里已经有表时，每个第一次迁移它的服务都会被问到同一个问题，即使那些表是共用这个库的其他服务的：
+没有任何记录能说明本服务的迁移是否已经建过其中的表。为该服务执行一次 `--migrate-baseline=<version>`，
+它的迁移一个都没有执行过时写 `0`。
+
+MySQL 的 DDL 会隐式提交。执行每个文件前，执行器会将其标记为 dirty；如果文件执行失败或进程中止，
+数据库保持 dirty，之后的运行会拒绝继续。检查数据库后，选择一种 `--migrate-resolve` 操作。
+恢复操作本身不执行迁移文件。如果无法将失败记录写入 `schema_migrations_audit`，
+执行器会输出警告日志，数据库仍保持 dirty。
+
+接管模式下拒绝所有迁移命令。迁移完成后，服务照常启动：在 `uat` 和 `prod` 中，
+`rt.AutoMigrate` 仍只读检查结构漂移，`--verify` 会检查本服务在 `schema_migrations` 中的记录是否为 dirty。
+
+Go 程序使用 `mysqlx.Migrate(ctx, target, mysqlx.MigrationOptions{Service: "order", Dir: "migrations"})`；
+服务模板调用 `kitexx.MigrateFlag()` 和 `kitexx.RunMigrate(cfg)`。
 
 ### 用 `redisx` 连 Redis，以及幂等请求
 
@@ -303,6 +402,111 @@ GORM，GORM 改之前还会逐列再比一遍。字段没有显式 `type:` 直�
 **跨副本的锁。** `redisx.WithLock(ctx, rt.Redis, "settle:"+matchID, 30*time.Second, func(ctx context.Context) error {...})` 在服务所有副本范围内持锁执行函数（key `lock:<服务>:<名字>`）：结算一场比赛、改一个会员的余额、同步一个厂商。第二个调用方立刻得到 `redisx.ErrLocked`，或 `redisx.Wait(2*time.Second)` 等一会再放弃。函数运行期间锁在后台自动续期，所以 TTL 是"进程死掉多久后别人能接手"，不是工作时限；中途锁丢了（Redis 不可用、key 被删）函数的 ctx 被取消，WithLock 返回 `redisx.ErrLockLost`。handler 里的 `sync.Mutex` 只锁本副本，所以 `devkit lint` 的 `mutex` 规则在 handler、repo 里拦它，自己写 `SetNX` 也拦（规则 `lock`）。指标 `locks_total{name,result}`、`lock_wait_seconds`。
 
 **读穿缓存。** `members := redisx.NewCache[repo.Member](rt.Redis, "member", 5*time.Minute).Negative(repo.ErrMemberNotFound, 30*time.Second)`，然后 `m, err := members.Get(ctx, id, func(ctx) (repo.Member, error) { return r.load(ctx, id) })`：有缓存给缓存（key `cache:<服务>:member:<id>`，JSON），没有就跑 loader——同一个 key 同一进程同时只跑一次，热 key 不会打穿数据库——结果按 TTL ±10% 存起来。`Negative` 把"查无此物"也记一小段时间。写方在事务**提交之后**调 `members.Del(ctx, id)`（提交前删，并发的读会把旧值填回去）。Redis 不可用时 Get 就是直接调 loader，每分钟告警一条：缓存是优化，不是真相来源；`rt.Redis` 为 nil（没开 redis）同理。类型结构变了就换个缓存名。指标 `cache_requests_total{name,result}`（hit、miss、negative、error）。
+
+### 统计缓冲：`redisx.StatBuffer`
+
+`rt.NewStatBuffer` 使用 `HINCRBY` 在 Redis 中聚合计数，再批量写入 MySQL 主库。在 `app.Setup` 中创建一次即可；它会立即启动，并在停机时刷盘。
+
+**StatBuffer 仅用于统计数据**（浏览量、点击量、曝光量）。不要用于资金账本、余额或其他需要直接数据库事务持久性的记录。
+
+```go
+// app/app.go：需要 mysql.enabled 和 redis.enabled
+views, err := rt.NewStatBuffer(kitexx.StatBufferOptions{
+    StatBufferOptions: redisx.StatBufferOptions{
+        Name:          "views",
+        FlushInterval: 5 * time.Second, // 默认 5s
+        Threshold:     1000,            // 默认 1000 次增量
+    },
+})
+if err != nil {
+    return nil, err
+}
+
+// handler 或 repo
+err = views.Incr(ctx, "item:42")       // +1
+err = views.Add(ctx, "item:42", 3)     // +3；负数表示减少
+```
+
+- 每隔 `FlushInterval` 刷盘一次，累计 `Threshold` 次增量时，或当前缓冲区达到 `FieldThreshold` 个不同的键（默认 1000）时也会刷盘。`Flush(ctx)` 可手动刷盘。
+- 刷盘在提取批次前获取可续期的 Redis 租约，同一缓冲区的所有副本共享该租约。只有持有者能释放租约；持有者退出后租约会自动过期。其他副本持有租约时，后台刷盘跳过本次；`Flush(ctx)` 会等待租约，直到 `ctx` 结束，无法获取时返回错误。
+- `FlushTimeout` 限制一次后台刷盘的时间（默认 10s）。键数量达到 `FieldThreshold` 的批次失败后，重试超时时间翻倍，最多为 `FlushTimeout` 的八倍。后台刷盘失败后等待 `FlushInterval`（默认 5s）再重试；连续失败时等待时间翻倍，最多为一分钟，若 `FlushInterval` 更长则以它为准。刷盘成功后恢复原间隔。`Flush(ctx)` 和停机时的最终刷盘不等待此间隔。
+- 指标：`stat_buffer_flush_total{buffer,status}`（`success`、`error`、`skipped`）、`stat_buffer_flush_duration_seconds{buffer}` 和 `stat_buffer_batch_size{buffer}`（键数量）。`buffer` 是配置的 `Name`；超过 100 个不同名称后，其余名称记为 `other`。
+- Lua 脚本将增量原子地移入带有唯一 ID 的待处理批次，新的增量继续单独累积。
+- MySQL 在同一个事务中把批次 ID 记录到 `stat_buffer_batches`，并把增量累加到 `stat_counters`（`buffer_name`、`stat_key`、`value`、`updated_at`）。事务提交后才删除 Redis 中的待处理批次。失败或崩溃后会重试同一批次，且只应用一次。
+- 停机时，缓冲区在服务自身的清理钩子之后、Redis 和 MySQL 关闭之前刷盘。`Close` 根据 `FlushTimeout` 确定等待时间；运行时会把它的停机时间预算传给缓冲区。其中一半时间留给最终刷盘：仍在运行的后台刷盘会被取消，最终刷盘重试其待处理批次，必要时等待其他副本。如果刷盘失败，数据保留在 Redis 中。`Stop()` 会取消正在进行的后台刷盘，并将增量保留在 Redis 中。
+- `buffer_name` 为 `<服务名>:<名称>`，可用 `b.Name()` 获取。键为 1 到 255 个字符，区分大小写。使用动态租户时，请在键中包含租户。
+- local 和 dev 在创建缓冲区时自动创建这两张表。uat 和 prod 需要先用 `--migrate` 执行 `kitexx.StatBatchesDDL` 和 `kitexx.StatCountersDDL`。新表为清理建立 `(buffer_name, created_at)` 索引。已有表仍可使用；如需为使用旧索引的表添加此索引，执行 `ALTER TABLE stat_buffer_batches DROP INDEX idx_stat_buffer_batches_created, ADD INDEX idx_stat_buffer_batches_buffer_created (buffer_name, created_at);`
+- `--verify` 和接管模式不会启动后台刷盘。接管模式下记录的增量保留在 Redis 中，由已部署的服务刷盘。
+- `stat_buffer_batches` 每个批次保留一行。运行时以每批 500 行删除超过 `kitexx.StatBufferOptions.BatchRetention`（默认 30 天）的记录，缓冲区启动一分钟到一分半钟后开始，之后每小时执行一次。`BatchRetention` 为负数时关闭此清理。删除前会检查 Redis，保留仍处于待处理状态的批次；3 秒内无法读取 Redis 时不删除任何记录。数据库账号需要 `stat_buffer_batches` 的 `DELETE` 权限。
+- 要让缓冲中的增量在 Redis 故障后仍然保留，Redis 需要开启持久化，并且不能淘汰这些键。
+
+要写入自己的 InnoDB 表，设置 `Write`。它与记录批次 ID 在同一个事务中执行，只能使用 `tx`：
+
+```go
+Write: func(ctx context.Context, tx *gorm.DB, batch redisx.StatBatch) error {
+    for key, delta := range batch.Values {
+        if err := tx.Exec("UPDATE items SET views = views + ? WHERE id = ?", delta, key).Error; err != nil {
+            return err
+        }
+    }
+    return nil
+},
+```
+
+### 滑动窗口限流：`redisx.SlidingLimiter`
+
+`redisx.SlidingLimiter` 可按任意维度组合限流，例如租户加用户、账号名或资源 ID。
+在 `app.Setup` 中创建一次（需要 `redis.enabled: true`）。它是可选功能，与
+`hertzx.Guard` 现有的按 IP 固定窗口限流同时生效。
+
+```go
+limiter, err := redisx.NewSlidingLimiter(rt.Redis, redisx.SlidingLimiterOptions{
+    Name:          "generate",
+    Window:        time.Minute,
+    Limit:         10,
+    FailurePolicy: redisx.FailClosed, // 默认值；也可设为 redisx.FailOpen
+})
+if err != nil {
+    return err
+}
+
+// handler 或 repo
+res, err := limiter.Allow(ctx, kitexx.TenantID(ctx), strconv.FormatInt(uid, 10))
+if err != nil {
+    // fail-closed 下 Redis 故障，或输入、上下文无效。
+    return err
+}
+if !res.Allowed {
+    // 等待 res.RetryAfterSeconds 秒后重试。
+}
+// res.Remaining：该键剩余可发起的请求数。
+```
+
+- 每个被接受的请求都记录在 Redis 有序集合中。一个 Lua 脚本读取 Redis 服务端的 `TIME`，删除超出 `Window` 的记录，并在剩余记录少于 `Limit` 时记录本次请求。因此所有副本使用同一时钟和同一计数。被拒绝的请求不会被记录。
+- `Allow` 接收一个或多个维度。各维度按长度编码，不同组合彼此区分。使用账号名前请先规范化（例如去除首尾空格并转为小写）。服务面向多个租户时，请把租户加入维度。
+- 每次调用只使用一个键 `sliding:{<sha256>}`，其哈希标签使键分散到 Redis Cluster 的各个槽。键在 `Window` 后过期。构造函数接受 `*redis.Client`、`*redis.ClusterClient` 及其他 `redis.Scripter` 客户端。
+- `FailurePolicy`：`redisx.FailClosed`（默认）在 Redis 故障时返回包装了 `redisx.ErrSlidingLimiterUnavailable` 的错误。`redisx.FailOpen` 放行请求且不返回错误。两种情况都会设置 `res.Degraded`。Redis 客户端为 nil 时处理方式相同。登录、支付等敏感操作请使用 fail-closed。`Timeout` 限制 Redis 调用时间（默认 150ms）。调用方的上下文被取消或超时时，无论哪种策略，`Allow` 都返回该上下文的错误，且不计为降级。
+- 同一个限流器在所有副本上必须使用相同的 `Name`、`Window` 和 `Limit`。内存随窗口内被接受的请求数增长，因此适合按用户或资源设置的中等额度限流。
+- 指标：`sliding_limit_rejected_total{limiter}` 和 `sliding_limit_degraded_total{limiter,policy}`。`limiter` 是固定的 `Name`；维度不会成为标签。限流器名称超过 100 个后，其余名称记为 `other`。
+
+HTTP 路由使用 `hertzx.SlidingLimit`。可以把它挂到路由上，或在生成的服务中由
+`router/*/middleware.go` 返回。使用 `hertzx.SlidingLimitUser` 时，该中间件必须在
+`hertzx.RequireLogin` 之后执行：
+
+```go
+mw, err := hertzx.SlidingLimit(limiter, hertzx.SlidingLimitUser)
+if err != nil {
+    return err
+}
+h.POST("/v1/generate", mw, generateHandler)
+
+// 自定义维度，例如资源 ID：
+resourceMW, err := hertzx.SlidingLimit(limiter, func(ctx context.Context, c *app.RequestContext) ([]string, error) {
+    return []string{kitexx.TenantID(ctx), c.Param("id")}, nil
+})
+```
+
+`hertzx.SlidingLimitUser` 使用经过验证的租户、realm 和用户，未登录时返回 401。动态租户模式下，请求没有租户时返回 500 并记录错误日志：租户中间件缺失或执行顺序过晚。键函数返回错误或空键时返回 400。超过限制返回 429、code 1008 和 `Retry-After`；fail-closed 返回 503、code 5001。Redis 正常响应时，响应带有 `X-RateLimit-Limit` 和 `X-RateLimit-Remaining`；串联多个限流器时，这些响应头对应最后执行的限流器。handler 可通过 `hertzx.SlidingLimitResult(c)` 读取该结果。请求上下文取消时，中间件以状态码 499 终止请求；请求超时仍返回 503。返回 429 时会记录警告日志，包含限流器名称、路由模板和 `Retry-After`，每个限流器每十秒最多记录一次。指标仍统计每一次拒绝。
 
 ### 用 `kafkax` 发事件和消费事件
 
@@ -397,6 +601,94 @@ resp.AvatarUrl = pub.URL(row.AvatarKey)                                  // "htt
 每次调用是一个客户端 span（`s3.<op>`）、一条 debug 日志和 `s3_requests_total{op, status}` / `s3_request_duration_seconds`；`Get` 在等待响应头和流式读取空闲时均受 `s3.timeout` 与 `ctx` 约束，`GetBytes` 约束整次下载，`List(ctx, "", limit)` 支持服务根前缀并自动翻页至 `limit`（默认 1000）。
 dev 的凭证是 SeaweedFS 的 admin 身份，放在 `app-datasources`（S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY）；正式环境给业务
 单独建一个只能访问这个桶的身份。
+
+#### 分片上传、对象响应头与区间读取
+
+```go
+opts := []s3x.PutOption{
+    s3x.WithCacheControl("public, max-age=31536000, immutable"),
+    s3x.WithContentDisposition(`attachment; filename="video.mp4"`),
+    s3x.WithMetadata(map[string]string{"owner": "42"}),
+}
+err := rt.S3.PutBytes(ctx, "video/42/cover.jpg", data, "image/jpeg", opts...)
+// Put 和 PresignPut 接受相同的可选参数。
+// 传入 PutOption 时请使用 PresignPutRequest：它会返回客户端必须发送的签名请求头。
+// PresignPut 只返回 URL。
+upload, err := rt.S3.PresignPutRequest(ctx, "video/42/cover.jpg", "image/jpeg", 5*time.Minute, opts...)
+
+id, err := rt.S3.InitMultipart(ctx, "video/42/file.mp4", "video/mp4", opts...)
+partURL, err := rt.S3.PresignUploadPart(ctx, "video/42/file.mp4", id, 1, 15*time.Minute)
+// 客户端 PUT 分片并保存响应中的 ETag。
+// 断点续传时，列出已经上传的分片。
+parts, err := rt.S3.ListParts(ctx, "video/42/file.mp4", id)
+obj, err := rt.S3.CompleteMultipart(ctx, "video/42/file.mp4", id, parts)
+// 或者放弃未完成的上传：
+err = rt.S3.AbortMultipart(ctx, "video/42/file.mp4", id)
+
+body, info, err := rt.S3.RangeGet(ctx, "video/42/file.mp4", 0, 1023) // 包含首尾；end 为 -1 时读到末尾
+```
+
+分片编号为 1 到 10000。在 Amazon S3 上，除最后一个分片外，每个分片至少 5 MiB。
+服务端要保存上传 id 以及对应的 key 和用户，在签发分片链接、列出分片、完成或放弃上传前核对这条记录。
+浏览器直传时，桶的 CORS 规则要允许 PUT 并暴露 `ETag` 响应头。建议配置桶的生命周期规则，清理废弃的分片上传。
+上传已不存在时，`AbortMultipart` 也返回成功。`CompleteMultipart` 返回的对象包含 key 和 ETag；大小用 `Stat` 获取。
+
+`Get`、`RangeGet` 和 `Stat` 会返回保存的响应头和元数据。所有操作都会拒绝含有
+`.` 或 `..` 路径段的 key。SeaweedFS 3.80 不会保留分片上传时设置的
+`Cache-Control` 和 `Content-Disposition`；单次上传会保留。
+
+#### CDN 签名线路
+
+```yaml
+s3:
+  cdn:
+    lines:
+      - name: main
+        base_url: https://cdn.example.com
+        mode: path                 # query（默认）或 path
+        secret_env: CDN_SIGNING_SECRET
+        weight: 3                  # 默认 1；0 表示停用
+        regions: [cn]              # 留空：所有地域
+      - name: backup
+        base_url: https://cdn-backup.example.com
+        mode: query
+        secret_env: CDN_BACKUP_SIGNING_SECRET
+        backup: true
+```
+
+```go
+dir := s3x.WithDirectory("video/42") // path 线路授权的目录；query 线路只签对象本身
+u, err := rt.S3.SignedURL("video/42/master.m3u8", "cn", 10*time.Minute, dir)
+// u.URL, u.Line
+all, err := rt.S3.SignedURLs("video/42/master.m3u8", "cn", 10*time.Minute, dir) // 选中的线路，然后是备选线路
+key, err := rt.S3.CDN().Verify(r.URL.RequestURI())                              // 源站校验：返回完整 key
+```
+
+`s3.cdn` 同时适用于 `static` 和 `platform` 两种来源。线路默认对应私密桶；公开桶前面的线路设置
+`public: true`，并通过 `rt.S3.Public()` 使用。密钥（至少 16 字节）来自 `secret_env` 或 `secret`。
+同一组线路必须指向同一个桶：URL 中包含服务前缀和 key。
+HMAC 签名不包含主机名和基础路径。提供相同内容的主线路和备用线路可以共用密钥；提供不同内容的线路必须使用不同的密钥。
+
+`CDN.Sign` 返回 `CDN.SignAll` 的第一个 URL。某条线路签不了这个对象时（path 线路遇到直接位于服务前缀下的对象），
+只要还有别的线路能签就跳过它。path 线路只是缺目录时不会跳过：调用返回 `s3x.ErrDirectoryRequired` 并指出是哪条线路，
+避免忘了传 `WithDirectory` 时所有请求悄悄落到备用线路上。
+
+明确指定了请求地域的线路优先于未指定地域的线路。服务在这些线路中按权重选择主线路。
+没有可用主线路时使用备用线路。服务端不探测 CDN 健康状态；`SignedURLs` 为客户端提供切换用的备选地址。
+
+路径签名 URL 的格式是
+`<base_url>/_signed/<expires>.<depth>.<hmac>/<prefix>/<directory>/<file>`。
+它授权 `s3x.WithDirectory("video/42")` 指定的目录（path 线路必须传，且对象必须在该目录内），
+因此相对路径的 HLS 子清单和分片会继承令牌。路径签名不会授权整个服务前缀；
+直接位于服务前缀下的对象请使用 Query 签名。Query 签名的 URL 只授权一个对象。
+
+CDN 边缘或源站必须先校验签名再返回内容，边缘回源时要去掉 `/_signed/<token>`。
+`s3x.VerifyPathSignature` 和 `s3x.VerifyQuerySignature` 使用 `s3x.HMACConfig` 校验。
+HMAC-SHA256 的输入依次为 `devkit-s3x-v1`、模式（`path` 或 `query`）、服务前缀、授权范围、过期时间，
+每一项编码为 `<字节长度>:<值>`；路径签名的授权范围是不带末尾斜杠的完整目录，Query 签名的授权范围是完整对象 key，
+过期时间是 Unix 秒。校验会拒绝不属于签名的 Query 参数。路径签名默认拒绝所有 Query 参数；
+`s3x.HMACConfig.AllowedPathQuery` 可列出允许的无害参数名。CDN 必须在返回缓存的私密内容之前校验令牌。
+要使用 CDN 厂商自己的签名方式，实现 `s3x.LineSigner` 并调用 `rt.S3.SignWith`，或者构建 `s3x.NewCDN`。
 
 ### 用 `httpx` 调外部接口
 
@@ -614,6 +906,7 @@ IDL 侧是 `common.Money {string amount, string currency}`（项目的 `idl/comm
 ```yaml
 auth:
   enabled: true
+  issuer: shop                               # 必填：认证服务、网关和 RPC 服务使用同一个值
   private_key: "${AUTH_JWT_PRIVATE_KEY}"     # 只有认证服务：Ed25519 种子（base64），用它签 EdDSA 令牌
   public_keys: ["${AUTH_JWT_PUBLIC_KEY}"]    # 网关：验签用的公钥（不保密），轮换时列两个
   # secret: "${AUTH_JWT_SECRET}"             # 旧的 HS256 共用密钥：只在迁移期间填，填了才签 / 认 HS256
@@ -626,6 +919,18 @@ auth:
 访问令牌用 Ed25519 签名（EdDSA，头里带 `kid`）：私钥只在认证服务里，网关只有公钥，所以攻破任何一个网关都签不出令牌。
 `go run github.com/devkit-infra/devkit-common/cmd/authkey@latest` 生成一对。旧的 HS256 共用密钥（`secret`）只为迁移保留：网关同时配着它和
 公钥时两种都认，等最后一个 HS256 令牌过期（access_ttl）就从所有服务拿掉；刷新令牌不是 JWT，切换不用大家重新登录。
+
+**必填的身份配置（devkit-common v0.86.0）**：用户令牌没有默认签发方。`auth.enabled` 为 true 时必须设置 `auth.issuer`；
+`identity.mode` 为 `log` 或 `enforce` 时必须设置 `identity.issuer`。认证服务、网关和 RPC 服务使用同一个值。
+留空时取 `AUTH_JWT_ISSUER`。`service_identity.mode` 为 `log` 或 `enforce` 时必须设置 `service_identity.dir` 和
+`service_identity.audience`；留空时分别取 `SERVICE_IDENTITY_DIR` 和 `SERVICE_IDENTITY_AUDIENCE`。
+显式配置优先于这些环境变量。未开启的功能不需要这些值。集群签发方 `service_identity.issuer` 保留 Kubernetes 默认值。
+
+升级到 v0.86.0 之前，请在每个环境的配置或部署环境中设置这些值。只通过 `IDENTITY_CHECK` 或 `SERVICE_IDENTITY`
+开启检查的部署也一样：缺少必填值时 `kitexx.NewRuntime` 会启动失败。
+发送服务令牌的调用方需要设置 `service_identity.dir`（或 `SERVICE_IDENTITY_DIR`），即使它自身的服务身份检查是关闭的；
+没有目录时不会发送令牌。若要继续使用现有令牌和挂载，请显式配置以前的值（`sportsbook`、
+`sportsbook-rpc`、`/var/run/secrets/sportsbook`）。更改签发方会使之前签发的 access 令牌失效。
 
 **下游核对登录者（`identity:`）**：网关把登录者（uid、realm、会话）放进调用链的 metainfo 往下传，但 metainfo 是调用方自己写的，
 能连上某个服务的程序就能冒充任何人。所以网关也把用户的访问令牌一起传下去（`kitexx.Token(ctx)`），RPC 服务用公钥核对：令牌有效，
@@ -647,7 +952,7 @@ RPC 的 handler 不要再信请求体里的 uid：对登录者本人办事的方
 盯着玩家网关可达的方法。
 
 **服务身份（`service_identity:`）**：callers 认的调用方服务名是调用方自己写在 TTHeader 里的，可以冒充。每个 Pod 挂一个集群为它
-自己的 ServiceAccount 签发的投射令牌（受众 `sportsbook-rpc`，默认在 `/var/run/secrets/sportsbook/rpc-token`，旁边是读集群公钥用的
+自己的 ServiceAccount 签发的投射令牌（受众为 `service_identity.audience`，位于 `<service_identity.dir>/rpc-token`，旁边是读集群公钥用的
 `api-token` 和 `ca.crt`），客户端每次调用附上它（只到下一跳），服务端用集群的 OIDC 公钥本地核对签名、签发方、受众、过期、允许的
 namespace，以及 ServiceAccount 名字等于调用方服务名；核对通过后 callers 按核对出的名字判断。`service_identity.mode`：off（默认）/
 log / enforce（拒绝，1007）；没写时取环境变量 `SERVICE_IDENTITY`、`SERVICE_IDENTITY_NAMESPACES`。指标 `rpc_service_identity_total`。接管模式下，本机实例附上 devkit 放在
@@ -668,6 +973,63 @@ log / enforce（拒绝，1007）；没写时取环境变量 `SERVICE_IDENTITY`�
 
 后台网关记录谁做了什么：`hertzx.Audit(h, openAPI, sink)`（app.Setup 里装在 RequireLogin 之后）对每个被审计的接口每次调用记一条 `AuditEntry`，不论成功失败：时间、realm 与 uid、IDL 里的接口标题、方法、路径、权限点、请求体和响应体（JSON 任意层级含数组、表单都打码：password、token、key、card、证件号、银行账号等键的值换成 ***；其他格式不记内容只记大小——v0.82.0 起解不开的 JSON 也算这一类、不再当表单解析：以 `{`、`[`、`"` 开头的，或有任何一个键不像字段名的请求体只记大小，因为键从不打码，而坏 JSON 的碎片连同里面的密钥会变成键；`hertzx.Bind` 回的 1001 `msg` 也不再带 JSON 解码器在原因后面打印的请求体片段，那段文字会随响应进审计；各最多 4 KiB，在字符边界上截并以 `hertzx.AuditTruncated` 结尾）、HTTP 状态与业务码、trace id、来源 IP、User-Agent 与客户端送来的设备号（`X-Device-Id`，经 Client 中间件）、耗时。哪些接口记：IDL 方法注释 `// @audit` 一定记（登录），`// @noaudit` 不记，其余看权限点——有且不以 `.view` 结尾就记。handler 不写任何东西。sink 决定记到哪；`hertzx.NewAsyncSink(store)` 把"存一批"的函数（调账号服务的 RPC、写表）变成不阻塞请求的 sink：队列 1000、每秒或满 100 条刷一次、失败整批重试一次后逐条存（一条被拒不连累同批；连续 3 条被拒判定存储宕了，同批剩下的直接丢弃，原因 `store_down`）、丢弃记日志并计入指标 `audit_entries_dropped_total{reason}`；用 kitexx.OnShutdown 注册 Close 以便退出前刷完。
 
+### 存活与就绪探针
+
+`/healthz` 和 `/readyz` 由指标监听端口提供（`metrics.enabled: true`，端口默认 9091，可用 `metrics.addr` 修改），
+RPC 服务和 HTTP 服务都一样。服务自己的端口（`service.addr`）不提供：网关对外的端口不会把依赖的状态说出去，
+服务自己注册了同名路由的也照常可用。没有打开 `metrics.enabled` 时没有探针接口。
+
+- `/healthz` 表示存活，从不访问外部服务。启动期间、服务期间和退出期间都返回 200，直到全部退出钩子执行完毕。
+- `/readyz` 表示就绪。服务开始监听并完成注册之前，以及收到终止信号之后，返回 503。正常服务期间，
+  它并发检查已启用的 MySQL、Redis 和 Kafka，所有检查合计限时 500ms。MySQL 或 Redis 故障时返回 503。
+- Kafka 也会被检查，但默认情况下 Kafka 故障只会在响应中标记为 `degraded`，服务仍保持就绪。
+  如果服务离开 Kafka 就无法工作，设置 `kafka.critical: true`，此时 Kafka 故障会让 `/readyz` 返回 503。
+
+`rt.Health()` 是两个探针背后的生命周期状态；HTTP 服务开始监听和开始退出时，`hertzx` 向它报告。
+`metricsx.SetProbeHandlers` 把该状态接到指标监听端口，`metricsx` 因此不需要依赖 `kitexx`。
+
+退出时，就绪探针先于注销变为失败。随后服务继续提供服务 `shutdown.deregister_wait`，未启用 Nacos 或从 Nacos 注销失败时也会等待。
+指标端口在其他所有退出钩子之后关闭。
+
+```yaml
+kafka:
+  enabled: true
+  critical: false   # true：Kafka 无响应时 /readyz 返回 503
+```
+
+Kubernetes 示例。RPC 服务和 HTTP 服务相同：探针指向指标端口，不能指向 `service.addr`，那个端口不提供这两个路径：
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 60
+  containers:
+    - name: order
+      ports:
+        - name: metrics
+          containerPort: 9091
+      startupProbe:
+        httpGet:
+          path: /readyz
+          port: metrics
+        periodSeconds: 5
+        timeoutSeconds: 2
+        failureThreshold: 60
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: metrics
+        periodSeconds: 10
+        timeoutSeconds: 2
+        failureThreshold: 3
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: metrics
+        periodSeconds: 2
+        timeoutSeconds: 1
+        failureThreshold: 1
+```
+
 ### 用 `metricsx` 出指标
 
 ```yaml
@@ -676,7 +1038,7 @@ metrics:
   addr: 9091        # 默认值，服务 chart 抓的就是这个端口
 ```
 
-不用写代码：开了 `metrics.enabled`，框架在这个端口提供 `/metrics`（和 `/healthz`），与服务自己的端口分开，
+不用写代码：开了 `metrics.enabled`，框架在这个端口提供 `/metrics`（和 `/healthz`、`/readyz`），与服务自己的端口分开，
 所以永远不会从 ingress 暴露出去。记录的指标：
 
 - `rpc_server_requests_total{rpc_service, rpc_method, code}` 和 `rpc_server_duration_seconds`：处理的每个 RPC；
@@ -687,6 +1049,8 @@ metrics:
   `code` 的取值同上（客户端同样从 RPCInfo 读：Kitex 等所有中间件返回后才把业务错误交给调用方）
 - `http_server_requests_total{http_method, http_route, status}` / `http_server_duration_seconds`（Hertz）：
   route 是 IDL 里的模式，不是原始路径；没匹配到路由的请求记为 `unmatched`
+- `sliding_limit_rejected_total{limiter}` 和 `sliding_limit_degraded_total{limiter,policy}`：`redisx.SlidingLimiter` 拒绝的请求，以及 Redis 不可用时做出的决定
+- `stat_buffer_flush_total{buffer,status}`、`stat_buffer_flush_duration_seconds{buffer}` 和 `stat_buffer_batch_size{buffer}`：`redisx.StatBuffer` 的刷盘
 - `go_sql_*`（MySQL 连接池，按库）、`redis_commands_total{cmd, status}` / `redis_command_duration_seconds`、
   `kafka_events_published_total`、`kafka_events_handled_total{topic, result}`（`ok`、`retried`、`dlq`）、
   `kafka_records_produced_total`、`kafka_records_fetched_total`、`kafka_broker_connects_total`，以及 Go 运行时和进程指标
