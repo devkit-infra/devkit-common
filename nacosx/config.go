@@ -55,6 +55,10 @@ type watch struct {
 	sum       string // of the content the subscribers saw last
 	content   string
 	subs      []*subscriber
+	// diverged: non-strict subscribers received pushed content that strict
+	// subscribers did not, because reading it back from the server failed.
+	diverged  bool
+	strictSum string // what strict subscribers saw last while diverged
 }
 
 type subscriber struct {
@@ -62,6 +66,9 @@ type subscriber struct {
 	// quiet subscribers write the record of a change themselves, because they
 	// know more about it: what changed, and whether it was accepted.
 	quiet bool
+	// strict subscribers only take content read back from the server.
+	strict  bool
+	onError func(error)
 }
 
 // where names the configuration in records and errors.
@@ -208,25 +215,66 @@ func (w *watch) changed(pushed string) {
 		// What the server says now cannot be out of date.
 		if now, err := w.fetch(); err == nil {
 			content = now
+		} else {
+			strict := false
+			for _, sub := range w.subs {
+				if sub.strict {
+					strict = true
+					if sub.onError != nil {
+						sub.onError(err)
+					}
+				}
+			}
+			if strict {
+				// Strict subscribers wait for the periodic refresh; the
+				// others receive the pushed content as they would without
+				// a strict subscriber.
+				if !w.diverged {
+					w.diverged = true
+					w.strictSum = w.sum
+				}
+				w.applyTo(content, true)
+				return
+			}
 		}
 	}
 	w.apply(content)
 }
 
-// apply tells the subscribers when content is not what they saw last. The
-// caller holds mu.
+// apply tells the subscribers when content read from the server is not what
+// they saw last. The caller holds mu.
 func (w *watch) apply(content string) {
+	w.applyTo(content, false)
+}
+
+func (w *watch) applyTo(content string, nonStrictOnly bool) {
 	s := sum(content)
-	if s == w.sum {
+	changed := s != w.sum
+	strictChanged := changed
+	if w.diverged {
+		strictChanged = s != w.strictSum
+	}
+	if nonStrictOnly {
+		strictChanged = false
+	}
+	if !changed && !strictChanged {
+		if !nonStrictOnly {
+			w.diverged = false
+			w.strictSum = ""
+		}
 		return
 	}
 	prev := w.sum
 	w.content, w.sum = content, s
+	if !nonStrictOnly {
+		w.diverged = false
+		w.strictSum = ""
+	}
 	loud := false
 	for _, sub := range w.subs {
 		loud = loud || !sub.quiet
 	}
-	if loud {
+	if loud && changed {
 		fields := append(w.fields(), zlog.Str("md5", short(prev)+"→"+short(s)), zlog.Int("bytes", len(content)))
 		if content == "" {
 			zlog.Warn("config deleted", fields...)
@@ -235,7 +283,13 @@ func (w *watch) apply(content string) {
 		}
 	}
 	for _, sub := range w.subs {
-		w.deliver(sub, content)
+		if sub.strict {
+			if strictChanged {
+				w.deliver(sub, content)
+			}
+		} else if changed {
+			w.deliver(sub, content)
+		}
 	}
 }
 

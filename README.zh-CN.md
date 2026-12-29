@@ -752,6 +752,117 @@ log / enforce（拒绝，1007）；没写时取环境变量 `SERVICE_IDENTITY`�
 `{code: 1004}`，会话已失效回 `{code: 1005}` 并在 `data.reason` 里说明原因（`replaced`、`logout`、`refresh_replayed` 或 `RevokeAll` 传入的词），会话存储（Redis）异常时记 ERROR 并回 HTTP 503 `{code: 5001}`，避免短暂抖动导致客户端丢弃令牌全员掉线。身份随上下文走：网关 handler 和它调用的每个 RPC 服务里 `kitexx.UID(ctx)`（登录校验已经跑过的地方用 `kitexx.MustUID(ctx)`；`kitexx.Realm(ctx)` 取领域）
 都能拿到，`uid` 永远不再是请求字段。授权（能做什么）不在这里。
 
+### 动态租户
+
+`tenant.dynamic`（默认 `false`）让一套部署服务多个租户。关闭时，每个服务继续使用
+`TENANT_CODE` 指定的静态租户，`kitexx.TenantID(ctx)` 返回该值。请在部署中的所有网关
+和 RPC 服务上开启；切换模式需要重启。
+
+动态模式下，`hertzx.New` 会安装 `hertzx.Tenant(rt)`。它只根据 HTTP `Host` 请求头
+解析租户：转为小写，去掉端口和末尾的点。请求体、查询参数和转发请求头都不会决定租户。
+未知域名返回 403。`/healthz` 和 `/readyz` 无需租户域名即可访问。
+
+框架自己读取域名映射：
+
+- 本地：每个服务的 `conf/local.yaml` 中的 `tenant.domains`，每秒重新读取。请给网关
+  和本地 RPC 服务配置相同的映射。
+- 部署环境和接管模式：独立的 Nacos 配置 `tenant-domains.yaml`，位于 Nacos 客户端的
+  命名空间和分组中。框架监听变更，另外每 5 秒读取一次。
+
+```yaml
+# conf/local.yaml
+tenant:
+  dynamic: true
+  domains:
+    a.localhost: tenant_a
+    b.localhost: tenant_b
+```
+
+```yaml
+# Nacos: tenant-domains.yaml
+domains:
+  a.example.com: tenant_a
+  b.example.com: tenant_b
+```
+
+租户 ID 为 1 到 64 个字母、数字、`_`、`.` 或 `-`，以字母或数字开头。启动时，映射缺失、
+为空、格式错误或 Nacos 不可用，服务都会停止启动。有效映射会原子地替换内存快照。
+
+| 运行时变更 | 结果 |
+|---|---|
+| 变为空或被删除 | 清空映射；业务请求和 `/readyz` 返回 503，直到收到有效映射 |
+| 格式错误 | 拒绝更新并记录警告；保留之前的有效映射 |
+| Nacos 断开 | 记录警告；保留最后一份有效映射 |
+
+保存域名的业务后台在保存后发布完整映射：
+
+```go
+err := rt.SyncTenantDomains(ctx, map[string]string{
+    "a.example.com": "tenant_a",
+    "b.example.com": "tenant_b",
+})
+```
+
+部署环境中它写入 Nacos，本地则改写 `conf/local.yaml`。后台需要串行化并发写入：
+最后一次写入会替换整个映射。发布空映射会使服务不可用。框架不会回调业务代码查询租户。
+底层的订阅和写入操作是 `nacosx.Client.WatchRaw` 和 `nacosx.Client.Publish`。
+无法从 Nacos 回读变更时，`WatchRaw` 订阅者会收到错误通知，同一 data id 的普通 `OnChange` 订阅者仍会收到推送的内容。
+
+**RPC 与认证。** 租户通过持久 metainfo `TENANT_ID`（`kitexx.TenantKey`）传递；
+处理器用 `kitexx.TenantID(ctx)` 读取。认证服务验证用户凭据后签发绑定租户的令牌：
+
+```go
+tokens, err := issuer.LoginTenant(ctx, kitexx.TenantID(ctx), authx.RealmMember, uid)
+```
+
+显式指定的租户必须与上下文一致。动态模式下，`issuer.Login` 同样绑定上下文中的租户，
+并拒绝没有租户的上下文。访问令牌、刷新令牌和 Redis 会话都带有租户；同一 UID 在两个
+租户中有各自独立的会话。网关和每个 RPC 服务都会拒绝租户缺失或与上下文不一致的令牌，
+与 `identity.mode` 无关。RPC 服务需要 `identity.public_keys` 和 `identity.issuer`，
+或者其 `auth:` 段中的密钥。
+
+匿名 RPC 调用，包括后台任务和事件消费者发出的调用，必须来自经 `service_identity`
+验证的调用服务。因此 RPC 服务需要将 `service_identity.mode` 设为 `log` 或 `enforce`，
+每个调用方都需要 `service_identity.dir`。两种模式下都会强制执行租户检查。仅在本地环境
+（`APP_ENV=local` 或未设置）且非接管模式下，RPC 服务可以在没有 `service_identity` 时启动；
+此时会记录警告，仍会校验用户令牌，并继续拒绝未经验证的调用方发出的、不带用户令牌的调用。接管实例
+无法验证调用服务，会拒绝这类调用。
+
+**后台任务与管理员。** 由 `rt.RunJob` 启动的任务开始时没有租户，也没有用户：
+
+```go
+err := kitexx.ForEachTenant(ctx, func(ctx context.Context) error {
+    tenant := kitexx.TenantID(ctx)
+    _ = tenant
+    return nil
+})
+```
+
+`kitexx.JobTenants(ctx)` 和 `kitexx.WithJobTenant(ctx, id)` 只能在这样的任务上下文中
+使用。对于管理员，请从可信的权限存储中加载 `allowedTenantIDs`：
+
+```go
+ctx, err := kitexx.AdminTenantContext(ctx, target, allowedTenantIDs)
+```
+
+每个目标租户，包括管理员自己的租户，都必须列在 `allowedTenantIDs` 中。
+`kitexx.AdminTenants` 列出当前已配置且被允许的租户，`authx.CheckAllowedTenant` 检查
+单个目标租户。切换到其他租户会移除管理员的用户身份和令牌，因为该令牌绑定原租户。
+下游调用随后是服务身份调用：请用于允许服务调用的 RPC 方法；要求用户登录的方法会拒绝该调用。
+`kitexx.AdminAuditFromContext(ctx)` 返回管理员 ID、原租户和目标租户，用于在当前进程中记录审计。
+这些审计信息不会转发给其他服务。
+
+动态模式下，上下文没有租户或身份属于其他租户时，`hertzx.PermissionCache.Points` 返回错误。
+
+**事件。** Kafka 事件和 outbox 记录携带请求的租户，消费者将其恢复到上下文中。没有租户
+时发布会失败。local 和 dev 会自动添加 `outbox.tenant_id`；uat 和 prod 请在开启动态模式前
+对已有的 outbox 表执行 `kafkax.OutboxTenantColumn`。`kafkax.DynamicOutboxDDL()` 创建带有
+该列的新表。静态模式既不写入也不读取 `tenant_id`，因此也适用于旧表。
+切换到动态租户前，请排空 outbox，或为所有未发送记录回填 `tenant_id`；动态消费者会把没有租户的事件送入死信队列。Kafka 主题只能允许可信服务写入，因为消费者信任事件中保存的租户。
+
+数据库、Redis 和 Kafka 连接仍在启动时选定。各租户共享这些连接，因此业务查询必须按
+`kitexx.TenantID(ctx)` 过滤。延迟任务（`delayx`）不保存租户。
+
 ### 后台操作审计 `hertzx.Audit`
 
 后台网关记录谁做了什么：`hertzx.Audit(h, openAPI, sink)`（app.Setup 里装在 RequireLogin 之后）对每个被审计的接口每次调用记一条 `AuditEntry`，不论成功失败：时间、realm 与 uid、IDL 里的接口标题、方法、路径、权限点、请求体和响应体（JSON 任意层级含数组、表单都打码：password、token、key、card、证件号、银行账号等键的值换成 ***；其他格式不记内容只记大小——v0.82.0 起解不开的 JSON 也算这一类、不再当表单解析：以 `{`、`[`、`"` 开头的，或有任何一个键不像字段名的请求体只记大小，因为键从不打码，而坏 JSON 的碎片连同里面的密钥会变成键；`hertzx.Bind` 回的 1001 `msg` 也不再带 JSON 解码器在原因后面打印的请求体片段，那段文字会随响应进审计；各最多 4 KiB，在字符边界上截并以 `hertzx.AuditTruncated` 结尾）、HTTP 状态与业务码、trace id、来源 IP、User-Agent 与客户端送来的设备号（`X-Device-Id`，经 Client 中间件）、耗时。哪些接口记：IDL 方法注释 `// @audit` 一定记（登录），`// @noaudit` 不记，其余看权限点——有且不以 `.view` 结尾就记。handler 不写任何东西。sink 决定记到哪；`hertzx.NewAsyncSink(store)` 把"存一批"的函数（调账号服务的 RPC、写表）变成不阻塞请求的 sink：队列 1000、每秒或满 100 条刷一次、失败整批重试一次后逐条存（一条被拒不连累同批；连续 3 条被拒判定存储宕了，同批剩下的直接丢弃，原因 `store_down`）、丢弃记日志并计入指标 `audit_entries_dropped_total{reason}`；用 kitexx.OnShutdown 注册 Close 以便退出前刷完。
@@ -846,6 +957,8 @@ metrics:
 ### 部署后验证 `verifyx`
 
 每次发布后，部署用新镜像再起一次 `<二进制> --verify`（ArgoCD 的 PostSync Job）：框架的检查和服务自己的检查对刚上线的部署跑一遍，失败就是 Job 失败，几分钟内触发告警。框架按配置检查：MySQL 能应答且迁移不是 dirty、Redis 能应答、outbox 没有超过两分钟还没发出的事件、Nacos 里至少有一个本服务实例、网关的 `VERIFY_BASE_URL/ping` 能应答。服务在 `app/verify.go`（`Checks(cfg, rt) []verifyx.Check`）加自己的几条：用测试账号登录读一条、调一个 RPC。检查必须对线上无害：只读，或对测试账号自己数据的幂等写。`verifyx.NewGateway(rt.GatewayURL())` 是网关调自己接口的客户端（`Get`、带响应壳的 `Post`、登录后带 Bearer）。`make verify` 在本机对本地环境跑同一套。失败的检查每 10 秒重试一次、持续两分钟才算失败（Job 在滚动刚健康时就开跑，外面的世界可能慢几秒）；每次重试记一条 `verify retrying`。
+
+可选环境变量 `VERIFY_HOST` 可为验证请求指定 HTTP `Host` 请求头，例如启用动态租户时设置 `VERIFY_HOST=a.example.com`。连接仍发往 `VERIFY_BASE_URL`。`VERIFY_HOST` 为空时使用 URL 中的主机名。网关只根据 HTTP `Host` 请求头确定租户，`/ping` 同样需要通过租户检查。
 
 ### 发布不用排顺序：依赖闸门（`idl.deps`）
 

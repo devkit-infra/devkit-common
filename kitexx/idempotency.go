@@ -19,6 +19,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/devkit-infra/devkit-common/internal/lease"
+	"github.com/devkit-infra/devkit-common/internal/tenantx"
 	"github.com/devkit-infra/devkit-common/metricsx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
@@ -346,6 +347,14 @@ func setSuccess(resp any, data []byte) error {
 // idempotencyKey 是请求结果在 Redis 里的键。带登录者的请求按 realm + uid 分键，
 // 无登录态的内部调用按调用方服务名分键，request_id 固定散列为十六进制摘要，杜绝后缀拼接碰撞。
 func idempotencyKey(ctx context.Context, service, requestID string) string {
+	key := staticIdempotencyKey(ctx, service, requestID)
+	if tenantx.Enabled() {
+		return "tenant:" + tenantx.Get(ctx) + ":" + key
+	}
+	return key
+}
+
+func staticIdempotencyKey(ctx context.Context, service, requestID string) string {
 	_, method, from := rpcNames(ctx)
 	sum := sha256.Sum256([]byte(requestID))
 	idHash := hex.EncodeToString(sum[:16])

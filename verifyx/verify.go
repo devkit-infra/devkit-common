@@ -34,6 +34,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/devkit-infra/devkit-common/internal/tenantx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
 
@@ -120,6 +121,10 @@ func safely(ctx context.Context, fn func(context.Context) error) (err error) {
 // developer's machine it defaults to the configured listen port.
 const BaseURLEnv = "VERIFY_BASE_URL"
 
+// HostEnv optionally names the HTTP Host header sent by verification
+// requests, for example a tenant domain, while connecting to BaseURL.
+const HostEnv = "VERIFY_HOST"
+
 // Gateway is an HTTP client for a gateway's own endpoints: the base URL
 // from VERIFY_BASE_URL or the fallback, JSON in and the {code, msg, data}
 // envelope out.
@@ -130,6 +135,7 @@ type Gateway struct {
 	// such as X-Device-Type when client.device.required is on.
 	Headers map[string]string
 	client  *http.Client
+	host    string
 }
 
 var defaultHeaders atomic.Pointer[map[string]string]
@@ -161,7 +167,20 @@ func NewGateway(fallback string) *Gateway {
 	if base == "" {
 		base = strings.TrimRight(fallback, "/")
 	}
-	return &Gateway{BaseURL: base, client: &http.Client{Timeout: 15 * time.Second}}
+	g := &Gateway{BaseURL: base, client: &http.Client{Timeout: 15 * time.Second}}
+	g.host = strings.TrimSpace(os.Getenv(HostEnv))
+	if g.host != "" {
+		g.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if len(via) > 0 && req.URL.Host == via[0].URL.Host {
+				req.Host = g.host
+			}
+			return nil
+		}
+	}
+	return g
 }
 
 // Envelope is a gateway answer.
@@ -220,9 +239,17 @@ func (g *Gateway) setHeaders(req *http.Request) {
 	for k, v := range g.Headers {
 		req.Header.Set(k, v)
 	}
+	if g.host != "" {
+		req.Host = g.host
+	}
 }
 
 func (g *Gateway) do(req *http.Request) ([]byte, error) {
+	if g.host != "" {
+		if _, err := tenantx.NormalizeDomain(g.host); err != nil {
+			return nil, fmt.Errorf("verifyx: %s: %w", HostEnv, err)
+		}
+	}
 	res, err := g.client.Do(req)
 	if err != nil {
 		return nil, err

@@ -155,6 +155,15 @@ func (rt *Runtime) readinessChecks() []*readinessCheck {
 	missing := func(name string) func(context.Context) error {
 		return func(context.Context) error { return fmt.Errorf("%s is enabled but not connected", name) }
 	}
+	if rt.Config.Tenant.Dynamic {
+		t := rt.tenants
+		checks = append(checks, &readinessCheck{name: "tenant_domains", critical: true, fn: func(context.Context) error {
+			if t == nil || len(t.Load().Domains) == 0 {
+				return errors.New("tenant domains are unavailable")
+			}
+			return nil
+		}})
+	}
 	if rt.Config.MySQL.Enabled {
 		fn := missing("mysql")
 		if db := rt.DB; db != nil {

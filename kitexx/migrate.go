@@ -37,7 +37,11 @@ func (rt *Runtime) EnsureFrameworkTables() error {
 	cfg := rt.Config
 	var want []struct{ name, ddl string }
 	if cfg.Kafka.Enabled && cfg.Kafka.Outbox.EnabledOrDefault() {
-		want = append(want, struct{ name, ddl string }{"outbox", kafkax.OutboxDDL})
+		ddl := kafkax.OutboxDDL
+		if cfg.Tenant.Dynamic {
+			ddl = kafkax.DynamicOutboxDDL()
+		}
+		want = append(want, struct{ name, ddl string }{"outbox", ddl})
 	}
 	if cfg.Delay.EnabledOrDefault() {
 		want = append(want, struct{ name, ddl string }{"delayed_task", delayx.DDL})
@@ -48,12 +52,19 @@ func (rt *Runtime) EnsureFrameworkTables() error {
 	m := rt.DB.Migrator()
 	var missing []string
 	outboxColumn := false // an outbox from before the service column
+	tenantColumn := false
 	for _, w := range want {
 		if !m.HasTable(w.name) {
 			missing = append(missing, w.name)
-		} else if w.name == "outbox" && !m.HasColumn(&kafkax.OutboxRow{}, "service") {
-			missing = append(missing, "outbox.service")
-			outboxColumn = true
+		} else if w.name == "outbox" {
+			if !m.HasColumn(&kafkax.OutboxRow{}, "service") {
+				missing = append(missing, "outbox.service")
+				outboxColumn = true
+			}
+			if cfg.Tenant.Dynamic && !m.HasColumn(&kafkax.OutboxRow{}, "tenant_id") {
+				missing = append(missing, "outbox.tenant_id")
+				tenantColumn = true
+			}
 		}
 	}
 	if len(missing) == 0 {
@@ -74,6 +85,12 @@ func (rt *Runtime) EnsureFrameworkTables() error {
 				return fmt.Errorf("kitexx: add outbox.service: %w", err)
 			}
 			zlog.Info("auto migrate: framework column added", zlog.Str("column", "outbox.service"))
+		}
+		if tenantColumn && !m.HasColumn(&kafkax.OutboxRow{}, "tenant_id") {
+			if err := rt.DB.WithContext(ctx).Exec(kafkax.OutboxTenantColumn).Error; err != nil && !mysqlx.IsCode(err, 1060, 1061) {
+				return fmt.Errorf("kitexx: add outbox.tenant_id: %w", err)
+			}
+			zlog.Info("auto migrate: framework column added", zlog.Str("column", "outbox.tenant_id"))
 		}
 		for _, w := range want {
 			if m.HasTable(w.name) {

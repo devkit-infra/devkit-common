@@ -3,6 +3,7 @@ package hertzx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -99,6 +100,9 @@ func RequirePermission(h *server.Hertz, load PermissionLoader, opts ...Permissio
 			return
 		}
 		id := authx.Identity{Realm: kitexx.Realm(ctx), UID: uid}
+		if kitexx.DynamicTenants() {
+			id.TenantID = kitexx.TenantID(ctx)
+		}
 		points, err := cache.Points(ctx, id)
 		if err != nil {
 			zlog.Ctx(ctx).Error("load permissions", zlog.Err(err))
@@ -148,8 +152,21 @@ func Spec(h *server.Hertz) []byte {
 }
 
 // Points returns the login's permission points, from the cache or the loader.
+// In dynamic tenant mode ctx must carry a tenant; an identity of another
+// tenant is refused. An identity without a tenant takes the one of ctx.
 func (c *PermissionCache) Points(ctx context.Context, id authx.Identity) ([]string, error) {
 	key := string(id.Realm) + ":" + itoa(id.UID)
+	if kitexx.DynamicTenants() {
+		tenant := ""
+		if ctx != nil {
+			tenant = kitexx.TenantID(ctx)
+		}
+		if tenant == "" || (id.TenantID != "" && id.TenantID != tenant) {
+			return nil, fmt.Errorf("hertzx: permission cache: %w", authx.ErrTenantMismatch)
+		}
+		id.TenantID = tenant
+		key = "tenant:" + tenant + ":" + key
+	}
 	c.mu.Lock()
 	e, ok := c.entries[key]
 	c.mu.Unlock()
@@ -169,7 +186,16 @@ func (c *PermissionCache) Points(ctx context.Context, id authx.Identity) ([]stri
 // Invalidate forgets one login's points (after its roles changed).
 func (c *PermissionCache) Invalidate(realm authx.Realm, uid int64) {
 	c.mu.Lock()
-	delete(c.entries, string(realm)+":"+itoa(uid))
+	key := string(realm) + ":" + itoa(uid)
+	delete(c.entries, key)
+	for k := range c.entries {
+		if strings.HasPrefix(k, "tenant:") {
+			// tenant:<id>:<realm>:<uid>; tenant ids contain no colon.
+			if _, rest, ok := strings.Cut(strings.TrimPrefix(k, "tenant:"), ":"); ok && rest == key {
+				delete(c.entries, k)
+			}
+		}
+	}
 	c.mu.Unlock()
 }
 

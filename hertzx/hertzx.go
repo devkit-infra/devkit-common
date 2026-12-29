@@ -97,6 +97,13 @@ func New(rt *kitexx.Runtime, opts ...hconfig.Option) (*server.Hertz, error) {
 		return nil, err
 	}
 	h.SetClientIPFunc(ClientIP(trusted, edges))
+	if cfg.Tenant.Dynamic {
+		if err := kitexx.CheckTenantRuntime(rt); err != nil {
+			return nil, err
+		}
+		// Before CORS: an unknown domain is refused whatever the method.
+		h.Use(Tenant(rt))
+	}
 	// CORS first: a preflight is answered before the login check sees it.
 	if cfg.CORS.Enabled {
 		h.Use(CORS(cfg.CORS))

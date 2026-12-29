@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/devkit-infra/devkit-common/internal/tenantx"
 	"github.com/devkit-infra/devkit-common/jobx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
@@ -57,6 +58,9 @@ func (rt *Runtime) RunJob(name string) int {
 	}
 	ctx, stop := SignalContext(context.Background())
 	defer stop()
+	if rt.Config.Tenant.Dynamic {
+		ctx = tenantx.JobContext(ctx)
+	}
 	err := jobx.Execute(ctx, rt.Config.Service.Name, jobs, name, lock)
 	RunShutdownHooks()
 	nacosCloseShared()

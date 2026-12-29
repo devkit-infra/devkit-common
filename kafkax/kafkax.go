@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 
 	"github.com/devkit-infra/devkit-common/config"
+	"github.com/devkit-infra/devkit-common/internal/tenantx"
 	"github.com/devkit-infra/devkit-common/metricsx"
 	"github.com/devkit-infra/devkit-common/zlog"
 )
@@ -246,6 +247,7 @@ type Client struct {
 	target  Target
 	service string
 	tenant  string
+	dynamic bool
 	tracer  *kotel.Tracer
 	hooks   []kgo.Hook
 	prod    *kgo.Client
@@ -468,7 +470,7 @@ func Open(ctx context.Context, t Target, cfg Config, service, tenant string) (*C
 	tracer := kotel.NewTracer()
 	hooks := kotel.NewKotel(kotel.WithTracer(tracer)).Hooks()
 	hooks = append(hooks, metricsHook{})
-	c := &Client{cfg: cfg, target: t, service: service, tenant: tenant, tracer: tracer, hooks: hooks, instance: uuid.NewString()}
+	c := &Client{cfg: cfg, target: t, service: service, tenant: tenant, dynamic: tenantx.Enabled(), tracer: tracer, hooks: hooks, instance: uuid.NewString()}
 	c.aborted, c.abort = context.WithCancel(context.Background())
 	prod, err := kgo.NewClient(append(c.baseOpts(),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
@@ -573,7 +575,11 @@ func (c *Client) Publish(ctx context.Context, topic, key, eventType string, data
 	if err != nil {
 		return fmt.Errorf("kafkax: encode %s: %w", eventType, err)
 	}
-	ev := Event{ID: uuid.NewString(), Type: eventType, TenantID: c.tenant, Time: time.Now().UnixMilli(), Data: payload}
+	tenant, err := c.eventTenant(ctx)
+	if err != nil {
+		return fmt.Errorf("kafkax: publish %s: %w", eventType, err)
+	}
+	ev := Event{ID: uuid.NewString(), Type: eventType, TenantID: tenant, Time: time.Now().UnixMilli(), Data: payload}
 	value, err := json.Marshal(ev)
 	if err != nil {
 		return fmt.Errorf("kafkax: encode envelope: %w", err)
@@ -587,6 +593,9 @@ func (c *Client) Publish(ctx context.Context, topic, key, eventType string, data
 			{Key: "content-type", Value: []byte("application/json")},
 			{Key: "event-type", Value: []byte(eventType)},
 		},
+	}
+	if c.dynamic {
+		rec.Headers = append(rec.Headers, kgo.RecordHeader{Key: TenantHeader, Value: []byte(tenant)})
 	}
 	start := time.Now()
 	if err := c.produce(c.cfg.publishTimeout(), rec)[0]; err != nil {
@@ -773,6 +782,11 @@ func (c *Client) handle(ctx context.Context, r *kgo.Record, h Handler) bool {
 	if ctx.Err() != nil {
 		return false
 	}
+	if c.dynamic && errors.Is(err, tenantx.ErrUnavailable) {
+		// Keep the offset: the event is delivered again once the mapping recovers.
+		zlog.Warn("event waits for tenant domains", zlog.Str("topic", r.Topic), zlog.Err(err))
+		return false
+	}
 	where := []zlog.Field{zlog.Str("topic", r.Topic), zlog.Str("key", string(r.Key)), zlog.Int("partition", r.Partition), zlog.Int("offset", r.Offset)}
 	if perr := c.park(ctx, r, err); perr != nil {
 		metricsx.KafkaEventsHandled.WithLabelValues(r.Topic, "park_failed").Inc()
@@ -808,7 +822,19 @@ func (c *Client) process(ctx context.Context, r *kgo.Record, h Handler) error {
 	defer func() { metricsx.KafkaHandleDuration.WithLabelValues(r.Topic).Observe(time.Since(start).Seconds()) }()
 	log = log.With(zlog.Str("type", ev.Type), zlog.Str("event_id", ev.ID))
 	span.SetAttributes(attribute.String("event.type", ev.Type), attribute.String("event.id", ev.ID))
-	claimed, dup, err := c.claim(ctx, stopping, r.Topic, ev.ID, log)
+	dedupeID := ev.ID
+	if c.dynamicTenant() {
+		var err error
+		ctx, err = c.consumeTenant(ctx, r, ev)
+		if err != nil {
+			log.Error("event tenant refused", zlog.Err(err))
+			return err
+		}
+		if dedupeID != "" {
+			dedupeID = ev.TenantID + ":" + dedupeID
+		}
+	}
+	claimed, dup, err := c.claim(ctx, stopping, r.Topic, dedupeID, log)
 	if err != nil {
 		return err // stopping while another consumer had the event in flight: it is redelivered
 	}

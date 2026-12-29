@@ -79,6 +79,7 @@ type Runtime struct {
 	providers map[string]*httpx.Client
 	starters  []starter
 	health    *Health
+	tenants   *tenantRuntime
 }
 
 // TenantEnv names the environment variable a deployment sets to say which
@@ -117,6 +118,10 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 		// deployment, with no CDN in between; it presents the first edge's
 		// key so that client.edges.required (fail closed) does not refuse it.
 		verifyx.SetDefaultHeaders(edges.SelfHeaders())
+	}
+	if err := rt.openTenants(); err != nil {
+		rollback()
+		return nil, err
 	}
 	rt.serveMetrics()
 	if err := rt.openMySQL(); err != nil {

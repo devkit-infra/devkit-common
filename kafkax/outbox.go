@@ -105,6 +105,7 @@ type OutboxRow struct {
 	Topic         string     `gorm:"column:topic"`
 	Key           string     `gorm:"column:msg_key"`
 	EventType     string     `gorm:"column:event_type"`
+	TenantID      string     `gorm:"column:tenant_id"` // dynamic tenants only
 	Payload       []byte     `gorm:"column:payload"`
 	Trace         string     `gorm:"column:trace"`
 	CreatedAt     time.Time  `gorm:"column:created_at"`
@@ -160,11 +161,22 @@ func (c *Client) PublishTx(ctx context.Context, tx *gorm.DB, topic, key, eventTy
 	if err != nil {
 		return fmt.Errorf("kafkax: encode %s: %w", eventType, err)
 	}
+	tenant := ""
+	if c.dynamic {
+		tenant, err = c.eventTenant(ctx)
+		if err != nil {
+			return fmt.Errorf("kafkax: outbox %s: %w", eventType, err)
+		}
+	}
 	carrier := propagation.MapCarrier{}
 	otel.GetTextMapPropagator().Inject(ctx, carrier)
 	now := time.Now()
-	row := &OutboxRow{Service: c.service, EventID: uuid.NewString(), Topic: topic, Key: key, EventType: eventType, Payload: payload, Trace: carrier.Get("traceparent"), CreatedAt: now, NextAttemptAt: now}
-	if err := tx.WithContext(ctx).Create(row).Error; err != nil {
+	row := &OutboxRow{Service: c.service, EventID: uuid.NewString(), Topic: topic, Key: key, EventType: eventType, TenantID: tenant, Payload: payload, Trace: carrier.Get("traceparent"), CreatedAt: now, NextAttemptAt: now}
+	insert := tx.WithContext(ctx)
+	if !c.dynamic {
+		insert = insert.Omit("TenantID")
+	}
+	if err := insert.Create(row).Error; err != nil {
 		return fmt.Errorf("kafkax: outbox insert %s: %w", eventType, err)
 	}
 	zlog.Ctx(ctx).Info("event queued", zlog.Str("topic", topic), zlog.Str("type", eventType), zlog.Str("key", key), zlog.Str("event_id", row.EventID))
@@ -322,6 +334,12 @@ func (c *Client) relayBatch(ctx context.Context, conn *gorm.DB, batch int) (int,
 	if topics := c.brokenTopics(now); len(topics) > 0 {
 		q = q.Where("topic NOT IN ?", topics)
 	}
+	// Static deployments may still use an outbox table without tenant_id.
+	// Before switching to dynamic tenants, drain the outbox or backfill
+	// tenant_id of every unsent row.
+	if !c.dynamic {
+		q = q.Omit("TenantID")
+	}
 	var rows []OutboxRow
 	if err := q.Order("id").Limit(batch).Find(&rows).Error; err != nil {
 		return 0, err
@@ -467,7 +485,11 @@ func (c *Client) produceRows(ctx context.Context, rows []OutboxRow) []error {
 	recs, at := make([]*kgo.Record, 0, len(rows)), make([]int, 0, len(rows))
 	for i := range rows {
 		row := &rows[i]
-		value, err := json.Marshal(Event{ID: row.EventID, Type: row.EventType, TenantID: c.tenant, Time: row.CreatedAt.UnixMilli(), Data: row.Payload})
+		tenant := c.tenant
+		if c.dynamic {
+			tenant = row.TenantID
+		}
+		value, err := json.Marshal(Event{ID: row.EventID, Type: row.EventType, TenantID: tenant, Time: row.CreatedAt.UnixMilli(), Data: row.Payload})
 		if err != nil {
 			errs[i] = fmt.Errorf("%w: %w", kerr.InvalidRecord, err)
 			continue
@@ -476,16 +498,20 @@ func (c *Client) produceRows(ctx context.Context, rows []OutboxRow) []error {
 		if row.Trace != "" {
 			pctx = otel.GetTextMapPropagator().Extract(ctx, propagation.MapCarrier{"traceparent": row.Trace})
 		}
+		headers := []kgo.RecordHeader{
+			{Key: "content-type", Value: []byte("application/json")},
+			{Key: "event-type", Value: []byte(row.EventType)},
+			{Key: "outbox-id", Value: []byte(fmt.Sprint(row.ID))},
+		}
+		if c.dynamic && tenant != "" {
+			headers = append(headers, kgo.RecordHeader{Key: TenantHeader, Value: []byte(tenant)})
+		}
 		recs, at = append(recs, &kgo.Record{
 			Topic:   row.Topic,
 			Key:     []byte(row.Key),
 			Value:   value,
 			Context: pctx,
-			Headers: []kgo.RecordHeader{
-				{Key: "content-type", Value: []byte("application/json")},
-				{Key: "event-type", Value: []byte(row.EventType)},
-				{Key: "outbox-id", Value: []byte(fmt.Sprint(row.ID))},
-			},
+			Headers: headers,
 		}), append(at, i)
 	}
 	if len(recs) == 0 {

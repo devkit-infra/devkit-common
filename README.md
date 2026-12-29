@@ -1186,6 +1186,149 @@ or the word passed to `RevokeAll`), and a session-store (Redis) failure is HTTP
 the gateway handler and in every RPC service it calls, so `uid` is never a
 request field. Authorization (what a principal may do) is not here.
 
+### Dynamic tenants
+
+`tenant.dynamic` (default `false`) lets one deployment serve several tenants.
+When it is off, every service keeps the static tenant of `TENANT_CODE`, and
+`kitexx.TenantID(ctx)` returns that value. Enable it in every gateway and RPC
+service of the deployment; switching modes needs a restart.
+
+`hertzx.New` installs `hertzx.Tenant(rt)` in dynamic mode. It resolves the
+tenant from the HTTP `Host` header alone: lowercase, without port or trailing
+dot. Request bodies, query parameters and forwarded headers never select a
+tenant. Unknown domains get 403. `/healthz` and `/readyz` remain accessible
+without a tenant domain.
+
+The framework reads the domain mapping itself:
+
+- Local: `tenant.domains` of each service's `conf/local.yaml`, read again every
+  second. Give the gateway and the local RPC services the same mapping.
+- Deployed environments and takeover mode: the separate Nacos configuration
+  `tenant-domains.yaml`, in the namespace and group of the Nacos client.
+  The framework listens for changes and also reads it every 5 seconds.
+
+```yaml
+# conf/local.yaml
+tenant:
+  dynamic: true
+  domains:
+    a.localhost: tenant_a
+    b.localhost: tenant_b
+```
+
+```yaml
+# Nacos: tenant-domains.yaml
+domains:
+  a.example.com: tenant_a
+  b.example.com: tenant_b
+```
+
+A tenant id is 1 to 64 letters, digits, `_`, `.` or `-`, starting with a letter
+or digit. At start, a missing, empty or malformed mapping, or an unavailable
+Nacos, stops the service. A valid mapping replaces the in-memory snapshot
+atomically.
+
+| Runtime change | Result |
+|---|---|
+| Empty or deleted | The mapping is cleared; business requests and `/readyz` return 503 until a valid mapping arrives |
+| Malformed | Rejected with a warning; the previous valid mapping stays |
+| Nacos disconnected | A warning; the last valid mapping stays |
+
+A business backend that stores domains publishes the complete mapping after
+saving it:
+
+```go
+err := rt.SyncTenantDomains(ctx, map[string]string{
+    "a.example.com": "tenant_a",
+    "b.example.com": "tenant_b",
+})
+```
+
+It writes Nacos in deployed environments and rewrites `conf/local.yaml`
+locally. Serialize concurrent writers in the backend: the last write replaces
+the whole mapping. Publishing an empty mapping makes the services unavailable.
+The framework never calls back into business code to look up a tenant.
+`nacosx.Client.WatchRaw` and `nacosx.Client.Publish` are the underlying
+subscription and write operations. When a change cannot be read back from
+Nacos, `WatchRaw` subscribers are notified of the error, while ordinary
+`OnChange` subscribers of the same data id still receive the pushed content.
+
+**RPC and authentication.** The tenant travels as the persistent metainfo
+`TENANT_ID` (`kitexx.TenantKey`); handlers read `kitexx.TenantID(ctx)`.
+After checking the user's credentials, the authentication service issues
+tenant-bound tokens:
+
+```go
+tokens, err := issuer.LoginTenant(ctx, kitexx.TenantID(ctx), authx.RealmMember, uid)
+```
+
+The explicit tenant must equal the context's. In dynamic mode `issuer.Login`
+also binds the context's tenant and refuses a context without one. Access
+tokens, refresh tokens and Redis sessions carry the tenant; the same UID in two
+tenants has separate sessions. The gateway and every RPC server refuse a token
+whose tenant is missing or differs from the context, independently of
+`identity.mode`. RPC servers need `identity.public_keys` and `identity.issuer`,
+or the keys of their `auth:` section.
+
+An anonymous RPC call, including one from a background job or an event
+consumer, must come from a calling service verified by `service_identity`.
+RPC servers therefore need `service_identity.mode` `log` or `enforce`, and
+every caller needs `service_identity.dir`. Tenant checks are enforced in both
+modes. Only in the local environment (`APP_ENV=local` or unset) and outside
+takeover mode, an RPC server may start without `service_identity`; it logs a
+warning, still verifies user tokens, and still refuses calls from unverified
+callers that carry no user token. A takeover instance cannot verify calling
+services and refuses such calls.
+
+**Background jobs and administrators.** A job started by `rt.RunJob` starts
+without a tenant or a user:
+
+```go
+err := kitexx.ForEachTenant(ctx, func(ctx context.Context) error {
+    tenant := kitexx.TenantID(ctx)
+    _ = tenant
+    return nil
+})
+```
+
+`kitexx.JobTenants(ctx)` and `kitexx.WithJobTenant(ctx, id)` work only in such a
+job context. For an administrator, load `allowedTenantIDs` from a trusted
+permission store:
+
+```go
+ctx, err := kitexx.AdminTenantContext(ctx, target, allowedTenantIDs)
+```
+
+Every target, including the administrator's own tenant, must be listed in
+`allowedTenantIDs`. `kitexx.AdminTenants` lists the allowed tenants that are
+currently configured, and `authx.CheckAllowedTenant` checks one target.
+Switching to another tenant removes the administrator's user identity and
+token, which is bound to the original tenant. The downstream call is then a
+service identity call: use it for RPC methods that allow service calls; methods
+that require a user login refuse it. `kitexx.AdminAuditFromContext(ctx)` returns
+the administrator's id and the original and target tenants, for an audit record
+in the current process. This audit information is not forwarded to other
+services.
+
+In dynamic mode, `hertzx.PermissionCache.Points` returns an error when the
+context has no tenant or when the identity belongs to another tenant.
+
+**Events.** Kafka events and outbox rows carry the request's tenant, and
+consumers restore it into the context. Publishing without a tenant fails.
+Local and dev add `outbox.tenant_id` automatically; in uat and prod apply
+`kafkax.OutboxTenantColumn` to an existing outbox table before enabling dynamic
+mode. `kafkax.DynamicOutboxDDL()` creates a new table with the column. Static
+mode neither writes nor reads `tenant_id`, so it also works with an older table.
+Before switching to dynamic tenants, drain the outbox or backfill `tenant_id`
+of every unsent row; dynamic consumers send events without a tenant to the
+dead-letter queue. Kafka
+topics must only accept writes from trusted services, because consumers trust
+the tenant stored in the event.
+
+Database, Redis and Kafka connections are still selected at start-up. Tenants
+share those connections, so business queries must filter by
+`kitexx.TenantID(ctx)`. Delayed tasks (`delayx`) do not store a tenant.
+
 ### Audit log of a back office with `hertzx.Audit`
 
 A back-office gateway records who did what: `hertzx.Audit(h, openAPI, sink)` (installed after RequireLogin in app.Setup) produces one `AuditEntry` per audited operation, whatever its outcome: time, realm and uid, the operation's title from the IDL, method, path, permission point, the request body and the response body, each as JSON with secret-looking keys redacted at any depth, arrays included (password, token, key, card, ID numbers, bank accounts...; a form body is redacted the same way, any other body is not recorded, only its size; since v0.82.0 JSON that does not parse is such a body and no longer read as a form: a body that starts with `{`, `[` or `"`, or one of whose keys does not look like a field name, keeps only its size, because a key is never redacted and a broken body's fragments, secrets included, became keys; and the 1001 `msg` of `hertzx.Bind` no longer carries the excerpt of the body the JSON decoder prints after its reason, which went into the answer and from there into the entry) and at most 4 KiB, cut at a character boundary and ended with `hertzx.AuditTruncated`, HTTP status and business code, trace id, client IP, user agent and the device id the client sent (`X-Device-Id`, through the Client middleware), duration. Which operations: `// @audit` on the IDL method always (a login), `// @noaudit` never, otherwise every operation with a permission point that is not a `.view`. Handlers write nothing. The sink decides where entries go; `hertzx.NewAsyncSink(store)` turns a batch store (an RPC to the account service, a table) into a sink that never blocks a request: a queue of 1000, flushed every second or 100 entries, one retry of the batch and then entry by entry (one refused entry does not lose the others; three refusals in a row mean the store is down and drop the rest of the batch at once, reason `store_down`), drops logged and counted in `audit_entries_dropped_total{reason}`; close it with kitexx.OnShutdown so the queue is flushed.
@@ -1304,6 +1447,8 @@ Takeover mode is how the local instance runs against the environment: `devkit ta
 ### Post-deploy verification with `verifyx`
 
 After every release the deployment runs the new image once more as `<binary> --verify` (an ArgoCD PostSync Job): the framework's checks and the service's own run against the live deployment, and a failure fails the Job and raises the failed-Job alert within minutes. The framework checks what the configuration enables: MySQL answers and the migrations are not dirty, Redis answers, the outbox has no event older than two minutes still unpublished, at least one instance of this service is registered in Nacos, and for a gateway `VERIFY_BASE_URL/ping` answers. A service adds its own few in `app/verify.go` (`Checks(cfg, rt) []verifyx.Check`): log in with a test account and read something, call one RPC. Checks must be harmless on a live system: read only, or an idempotent write to a test account's own data. `verifyx.NewGateway(rt.GatewayURL())` is an HTTP client for a gateway's own endpoints (`Get`, `Post` with the envelope, a bearer token after a login). `make verify` runs the same checks on a developer's machine against the local stack. A failing check is retried every 10 seconds for two minutes before it counts as failed (the Job starts the moment the rollout is healthy and the world can be a few seconds behind); each retry is a `verify retrying` record.
+
+Set the optional `VERIFY_HOST` environment variable to send a different HTTP `Host` header on verification requests, for example `VERIFY_HOST=a.example.com` when dynamic tenants are enabled. The connection still goes to `VERIFY_BASE_URL`. When `VERIFY_HOST` is empty, the host comes from the URL. The gateway resolves the tenant only from the HTTP `Host` header; `/ping` is subject to the same tenant check.
 
 ### Releases in any order: the dependency gate (`idl.deps`)
 

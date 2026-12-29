@@ -135,6 +135,9 @@ type Config struct {
 	// any caller can write) against the user token the gateway passes along
 	// with it. mode off / log / enforce; see identity.go.
 	Identity IdentityConfig `yaml:"identity"`
+	// Tenant: tenant.dynamic serves many tenants in one process, resolved
+	// from the HTTP Host. Off by default (one deployment, one TENANT_CODE).
+	Tenant TenantConfig `yaml:"tenant"`
 	// ServiceIdentity: prove the calling service with its ServiceAccount
 	// token (callers: then matches the proven name). mode off / log /
 	// enforce; see svcidentity.go.
@@ -225,6 +228,13 @@ func (rt *Runtime) Options() ([]server.Option, error) {
 	if err != nil {
 		return nil, err
 	}
+	var tenant endpoint.Middleware
+	if cfg.Tenant.Dynamic {
+		tenant, err = rt.tenantCheck()
+		if err != nil {
+			return nil, err
+		}
+	}
 	opts := []server.Option{
 		// Tags become the instance's Nacos metadata: the IDL generation (idldeps.go).
 		server.WithServerBasicInfo(&rpcinfo.EndpointBasicInfo{ServiceName: cfg.Service.Name, Tags: RegistrationMetadata(nil)}),
@@ -241,11 +251,17 @@ func (rt *Runtime) Options() ([]server.Option, error) {
 		server.WithMiddleware(Callers(cfg.Service.Name, cfg.Callers)),
 		// identity: the claimed login must match the user token it carries (log first, then enforce)
 		server.WithMiddleware(identity),
+	}
+	if tenant != nil {
+		// Always enforced in dynamic mode, before idempotency returns a stored answer.
+		opts = append(opts, server.WithMiddleware(tenant))
+	}
+	opts = append(opts,
 		server.WithMiddleware(ValidationMiddleware()),
 		server.WithMiddleware(rt.Idempotency()),
 		server.WithMetaHandler(transmeta.ServerTTHeaderHandler),
 		server.WithExitWaitTime(DrainTimeout(cfg)),
-	}
+	)
 	if cfg.DevRoute.Enabled() {
 		// tagged requests: the RPCs this service makes for them wait for the breakpoint [takeover]
 		opts = append(opts, server.WithMiddleware(devRouteCallOptions(cfg.DevRoute)))
@@ -409,6 +425,9 @@ func ClientOptions(cfg Config) ([]client.Option, error) {
 		opts = append(opts, client.WithClientBasicInfo(&rpcinfo.EndpointBasicInfo{ServiceName: cfg.Service.Name}))
 	}
 	opts = append(opts, devRouteClientOptions(cfg)...)
+	if cfg.Tenant.Dynamic {
+		opts = append(opts, client.WithMiddleware(clientTenantCheck()))
+	}
 	if cfg.RegistryDisabled {
 		return opts, nil
 	}

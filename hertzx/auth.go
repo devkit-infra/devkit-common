@@ -59,6 +59,12 @@ func RequireLogin(h *server.Hertz, v *authx.Verifier, spec []byte, publicPaths .
 			c.AbortWithStatusJSON(503, map[string]any{"code": 5001, "msg": "认证服务暂不可用，请稍后重试"})
 			return
 		}
+		if kitexx.DynamicTenants() {
+			if err := authx.CheckTenant(kitexx.TenantID(ctx), id.TenantID); err != nil {
+				reject(c, CodeUnauthenticated, "登录已过期，请重新登录")
+				return
+			}
+		}
 		ctx = kitexx.WithIdentity(ctx, id)
 		// the token itself goes along, so a service downstream can check the login it is told about
 		ctx = kitexx.WithToken(ctx, token)
