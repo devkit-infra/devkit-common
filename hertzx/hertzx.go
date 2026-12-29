@@ -121,7 +121,7 @@ func New(rt *kitexx.Runtime, opts ...hconfig.Option) (*server.Hertz, error) {
 	// after the guard's body limit: the request_id of the body, for the RPC calls
 	h.Use(RequestID())
 	// tenant.mode request: whose the request is, before the login check (RequireLogin comes after New)
-	if _, err := kitexx.TenantCheck(cfg.Tenant); err != nil {
+	if err := cfg.Tenant.Validate(); err != nil {
 		return nil, err
 	}
 	if cfg.Tenant.PerRequest() {

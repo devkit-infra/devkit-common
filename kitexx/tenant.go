@@ -68,6 +68,12 @@ func (c TenantConfig) mode() (string, error) {
 	return "", fmt.Errorf("kitexx: tenant.mode %q: %s or %s", m, TenantPerDeployment, TenantPerRequest)
 }
 
+// Validate refuses a mode that is neither of the two.
+func (c TenantConfig) Validate() error {
+	_, err := c.mode()
+	return err
+}
+
 // PerRequest reports whether each request names its tenant (mode request).
 // An unknown mode is false here and an error at start.
 func (c TenantConfig) PerRequest() bool {

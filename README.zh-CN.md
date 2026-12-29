@@ -1035,6 +1035,10 @@ hertzx.Tenants(h, func(ctx context.Context, c *app.RequestContext) (string, erro
 带着租户的调用到了 `mode: deployment` 的部署：租户就是该部署的租户时处理，否则以 1007 拒绝。
 所以独占一套部署的租户可以放在共享网关后面。
 
+把一套正在运行的部署从 `deployment` 切到 `request` 是一次割接，不是改个配置：之前签发的令牌不带租户，
+所有用户要重新登录；之前排队的 outbox 行和延迟任务没有租户，这些事件会被消费者拒绝，这些任务会失败。
+请先把这两张表排空。
+
 不在范围内：共享计算下每个租户一个数据库（按请求选择连接池），以及任何租户拓扑
 （平台租户、跨租户管理、域名表），这些由项目在以上机制之上自己实现。
 服务的测试用 `testx.WithTenantPerRequest()` 打开这个模式。

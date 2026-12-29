@@ -1599,6 +1599,12 @@ A call that names a tenant and reaches a deployment of `mode: deployment` is
 served when it names that deployment's tenant and refused (1007) otherwise: a
 tenant with a deployment of its own can sit behind a shared gateway.
 
+Switching a deployment that is running from `deployment` to `request` is a
+cut-over, not a setting: tokens issued before carry no tenant, so every user
+logs in again; outbox rows and delayed tasks queued before have no tenant, so
+those events are refused by their consumers and those tasks fail. Drain both
+tables first.
+
 Not covered: a database per tenant with shared compute (one pool per tenant
 chosen per request), and any tenant topology (a platform tenant, cross-tenant
 administration, domain tables), which is the project's to build on these.
