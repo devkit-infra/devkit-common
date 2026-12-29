@@ -90,8 +90,8 @@ func TestMigrationCommandSources(t *testing.T) {
 		}
 	}
 	tenant := fmt.Sprintf("mg%d", time.Now().UnixNano()%1_000_000_000)
-	platform, shared, own := tenant+"_platform", tenant+"_shared", tenant+"_order"
-	for _, name := range []string{platform, shared, own} {
+	platform, staticDB, shared, own := tenant+"_platform", tenant+"_static", tenant+"_shared", tenant+"_order"
+	for _, name := range []string{platform, staticDB, shared, own} {
 		execSQL("CREATE DATABASE `" + name + "`")
 		t.Cleanup(func() { _, _ = admin.Exec("DROP DATABASE IF EXISTS `" + name + "`") })
 	}
@@ -162,11 +162,11 @@ func TestMigrationCommandSources(t *testing.T) {
 	}
 
 	static := base
-	static.MySQL = mysqlx.Config{Enabled: true, Addr: dsn.Addr, DB: platform, User: dsn.User, Password: dsn.Passwd}
+	static.MySQL = mysqlx.Config{Enabled: true, Addr: dsn.Addr, DB: staticDB, User: dsn.User, Password: dsn.Passwd}
 	if code := RunMigrate(static); code != 0 {
 		t.Fatalf("static migration exited %d", code)
 	}
-	check(platform)
+	check(staticDB)
 
 	plat := base
 	plat.MySQL = mysqlx.Config{Enabled: true, Source: mysqlx.SourcePlatform}

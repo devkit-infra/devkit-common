@@ -129,8 +129,22 @@ func TestRuntimeReadDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rt.ReadDB == nil || rt.ReadDB != rt.DB {
-		t.Fatal("without read_addr, ReadDB must be DB")
+	if rt.ReadDB == nil {
+		t.Fatal("without read_addr, ReadDB must still be initialized")
+	}
+	primarySQL, err := rt.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	readSQL, err := rt.ReadDB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if primarySQL != readSQL {
+		t.Fatal("without read_addr, ReadDB must share the primary *sql.DB pool")
+	}
+	if err := rt.ReadDB.Exec("CREATE TABLE should_fail (id INT PRIMARY KEY)").Error; !errors.Is(err, mysqlx.ErrReadOnly) {
+		t.Fatalf("without read_addr, ReadDB write returned %v, want ErrReadOnly", err)
 	}
 	if err := closeMySQL(rt.DB, rt.ReadDB); err != nil {
 		t.Fatalf("closing a shared handle: %v", err)
