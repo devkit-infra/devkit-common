@@ -590,6 +590,11 @@ same way.
   without it go-redis ignores the deadline of a command's ctx, and a Redis
   that accepts connections and answers nothing holds a request for 40 s.
   Tests on miniredis (it supports CLIENT SETNAME).
+- `redisx/sliding.go`, `hertzx/sliding.go`: optional sliding window limits per
+  custom dimension, in addition to the per-IP limits of `hertzx.Guard`. One
+  Lua script and one hashed key per decision use Redis `TIME`; Redis failures
+  are fail-closed unless `FailOpen` is set. Metrics use the fixed limiter name,
+  never the dimensions.
 - `internal/lease`: a key in Redis held by this process (SET NX PX, renewed
   every ttl/3, compare-and-delete), used by `redisx.WithLock` and by whatever
   else must have one holder. The point of having it once is the second way to

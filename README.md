@@ -706,6 +706,93 @@ Write: func(ctx context.Context, tx *gorm.DB, batch redisx.StatBatch) error {
 },
 ```
 
+### Sliding window limits: `redisx.SlidingLimiter`
+
+`redisx.SlidingLimiter` limits requests by any combination of dimensions, such
+as tenant and user, account name or resource id. Create it once in `app.Setup`
+(requires `redis.enabled: true`). It is optional and works in addition to the
+existing per-IP fixed-window limits of `hertzx.Guard`.
+
+```go
+limiter, err := redisx.NewSlidingLimiter(rt.Redis, redisx.SlidingLimiterOptions{
+    Name:          "generate",
+    Window:        time.Minute,
+    Limit:         10,
+    FailurePolicy: redisx.FailClosed, // default; or redisx.FailOpen
+})
+if err != nil {
+    return err
+}
+
+// handler or repo
+res, err := limiter.Allow(ctx, kitexx.TenantID(ctx), strconv.FormatInt(uid, 10))
+if err != nil {
+    // Redis failed under fail-closed, or the input or context is invalid.
+    return err
+}
+if !res.Allowed {
+    // Retry after res.RetryAfterSeconds seconds.
+}
+// res.Remaining: requests this key may still make.
+```
+
+- Each accepted request is stored in a Redis sorted set. One Lua script reads
+  the Redis server's `TIME`, removes entries older than `Window`, and records
+  the request if fewer than `Limit` remain. All replicas therefore share one
+  clock and one count. Refused requests are not stored.
+- `Allow` takes one or more dimensions. They are encoded with their lengths, so
+  different combinations remain distinct. Normalize account names (for example
+  trim and lowercase) before using them. Include the tenant when the service
+  serves several tenants.
+- Each call uses one key, `sliding:{<sha256>}`, whose hash tag spreads keys
+  across Redis Cluster slots. The key expires after `Window`. The constructor
+  accepts `*redis.Client`, `*redis.ClusterClient` and other `redis.Scripter`
+  clients.
+- `FailurePolicy`: `redisx.FailClosed` (default) returns an error wrapping
+  `redisx.ErrSlidingLimiterUnavailable` when Redis fails. `redisx.FailOpen`
+  allows the request and returns no error. Both set `res.Degraded`. A nil Redis
+  client is treated the same way. Use fail-closed for login, payments and other
+  sensitive operations. `Timeout` bounds the Redis call (default 150ms).
+  If the caller's context is canceled or reaches its deadline, `Allow` returns
+  that context's error under either policy and does not count a degradation.
+- All replicas must use the same `Name`, `Window` and `Limit` for one limiter.
+  Memory grows with the number of accepted requests per window, so this limiter
+  suits moderate limits per user or resource.
+- Metrics: `sliding_limit_rejected_total{limiter}` and
+  `sliding_limit_degraded_total{limiter,policy}`. `limiter` is the fixed
+  `Name`; dimensions never become labels. After 100 distinct limiter names,
+  further names are recorded as `other`.
+
+HTTP routes use `hertzx.SlidingLimit`. Attach it to a route, or return it from
+`router/*/middleware.go` in a generated service. With `hertzx.SlidingLimitUser`,
+the middleware must run after `hertzx.RequireLogin`:
+
+```go
+mw, err := hertzx.SlidingLimit(limiter, hertzx.SlidingLimitUser)
+if err != nil {
+    return err
+}
+h.POST("/v1/generate", mw, generateHandler)
+
+// A custom dimension, for example a resource id:
+resourceMW, err := hertzx.SlidingLimit(limiter, func(ctx context.Context, c *app.RequestContext) ([]string, error) {
+    return []string{kitexx.TenantID(ctx), c.Param("id")}, nil
+})
+```
+
+`hertzx.SlidingLimitUser` uses the verified tenant, realm and user, and answers
+401 without a login. With dynamic tenants, a request without a tenant answers
+500 and logs an error: the tenant middleware is missing or runs too late.
+A key function error or an empty key answers 400. Over the
+limit is 429 with code 1008 and `Retry-After`; fail-closed is 503 with code 5001.
+Responses carry `X-RateLimit-Limit` and `X-RateLimit-Remaining` when Redis
+answered; with chained limiters these headers describe the last limiter that
+ran. `hertzx.SlidingLimitResult(c)` returns that decision to the handler.
+When the request context is canceled, the middleware stops the request with
+status 499; a deadline still answers 503. A 429 rejection logs a warning with
+the limiter name, route pattern and `Retry-After`, at most once every ten
+seconds per limiter. Every rejection is still counted in the metrics.
+
 ### Events with `kafkax`
 
 The `kafka:` section follows the pattern (`enabled`; `source static` with
@@ -1401,6 +1488,12 @@ is never reachable through the ingress, and records
 - `http_server_requests_total{http_method, http_route, status}` /
   `http_server_duration_seconds` (Hertz): the route is the IDL pattern,
   never the raw path; a request that matched no route is `unmatched`
+- `sliding_limit_rejected_total{limiter}` and
+  `sliding_limit_degraded_total{limiter,policy}`: requests refused by
+  `redisx.SlidingLimiter`, and decisions made while Redis was unavailable
+- `stat_buffer_flush_total{buffer,status}`,
+  `stat_buffer_flush_duration_seconds{buffer}` and
+  `stat_buffer_batch_size{buffer}`: flushes of `redisx.StatBuffer`
 - `go_sql_*` (the MySQL pool, by database), `redis_commands_total{cmd,
   status}` / `redis_command_duration_seconds`, `kafka_events_published_total`,
   `kafka_events_handled_total{topic, result}` (`ok`, `retried`, `dlq`),
