@@ -201,3 +201,64 @@ func TestTokenCheckerReturnsTheTenant(t *testing.T) {
 		t.Fatalf("Check of a token without a tenant: %+v %v", id, err)
 	}
 }
+
+// A logout is the request's tenant's, like a login: handed another tenant's
+// tokens it ends nothing of that tenant's. Before, tenant_b's tokens sent to
+// tenant_a's logout ended tenant_b's session, deleted its refresh token and
+// blacklisted its access token.
+func TestLogoutIsOfTheRequestsTenant(t *testing.T) {
+	iss, ver, srv := setup(t)
+	a, b, none := tenantCtx(t, "tenant_a"), tenantCtx(t, "tenant_b"), context.Background()
+	tb, err := iss.Login(b, RealmMember, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tn, err := iss.Login(none, RealmMember, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keysBefore := strings.Join(srv.Keys(), "\n")
+
+	for name, c := range map[string]struct {
+		ctx             context.Context
+		refresh, access string
+	}{
+		"tenant_b's tokens at tenant_a":        {a, tb.RefreshToken, tb.AccessToken},
+		"tenant_b's refresh token at tenant_a": {a, tb.RefreshToken, ""},
+		"tenant_b's access token at tenant_a":  {a, "", tb.AccessToken},
+		"tenant_b's tokens without a tenant":   {none, tb.RefreshToken, tb.AccessToken},
+		"tokens without a tenant at tenant_a":  {a, tn.RefreshToken, tn.AccessToken},
+	} {
+		if err := iss.Logout(c.ctx, c.refresh, c.access); err != nil {
+			t.Errorf("%s: %v, want the answer for tokens nobody knows", name, err)
+		}
+	}
+	if got := strings.Join(srv.Keys(), "\n"); got != keysBefore {
+		t.Errorf("a logout under another tenant changed the keys:\nbefore:\n%s\nafter:\n%s", keysBefore, got)
+	}
+	if _, err := ver.Verify(b, tb.AccessToken); err != nil {
+		t.Errorf("tenant_b's session after logouts under other tenants: %v", err)
+	}
+	if _, err := ver.Verify(none, tn.AccessToken); err != nil {
+		t.Errorf("the session without a tenant after a logout under tenant_a: %v", err)
+	}
+	// The refresh token was not consumed either.
+	tb2, err := iss.Refresh(b, tb.RefreshToken)
+	if err != nil {
+		t.Fatalf("tenant_b's refresh token after logouts under other tenants: %v", err)
+	}
+
+	// Under its own tenant the logout does what it always did.
+	if err := iss.Logout(b, tb2.RefreshToken, tb2.AccessToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ver.Verify(b, tb2.AccessToken); !errors.Is(err, ErrSessionRevoked) {
+		t.Errorf("tenant_b after its own logout: %v", err)
+	}
+	if err := iss.Logout(none, tn.RefreshToken, tn.AccessToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ver.Verify(none, tn.AccessToken); !errors.Is(err, ErrSessionRevoked) {
+		t.Errorf("the session without a tenant after its own logout: %v", err)
+	}
+}
