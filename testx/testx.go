@@ -30,7 +30,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -450,7 +449,7 @@ func openMySQL(t testing.TB, service, migrationsDir string, fresh bool) *gorm.DB
 		if err != nil || len(files) == 0 {
 			t.Fatalf("testx: no *.up.sql in %s (WithMySQL(\"\") for a project without SQL migrations)", migrationsDir)
 		}
-		sort.Strings(files)
+		sortMigrationFiles(files)
 	}
 	dbDSN := *dsn
 	dbDSN.DBName = name

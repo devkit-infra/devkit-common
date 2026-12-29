@@ -221,7 +221,7 @@ mysql:
 ### 表结构在模型里：`rt.AutoMigrate`
 
 **表结构写在项目 `lib/model/mysql` 里，一张表一个 Go 结构体；拥有这张表的服务在启动时把表补到和结构体一致。**
-业务表不写 SQL 迁移文件，repo 里不写 `CREATE TABLE`：
+默认情况下，业务表不需要 SQL 迁移文件，repo 里不写 `CREATE TABLE`；需要手写 SQL 的变更见[显式 SQL 迁移](#显式-sql-迁移---migrate)：
 
 ```go
 // app/app.go
@@ -252,7 +252,7 @@ GORM，GORM 改之前还会逐列再比一遍。字段没有显式 `type:` 直�
 
 它**故意不做**、必须由人来做的改动：删字段或改字段名（GORM 只加不删，改名会变成旧列旁边多一列）；收窄类型（varchar 变短、
 整数变小或有符号变无符号、decimal 位数变少、text 变 varchar：服务拒绝启动并指出是哪一列，因为 ALTER 可能截断或拒绝已有数据）；
-需要回填数据的变更。这些走人工迁移，和管数据库的人商量。
+需要回填数据的变更。这些走人工迁移，和管数据库的人商量，用 `--migrate` 执行。
 
 在哪开着：`local` 和 `dev` 开，表结构跟着代码走；`uat` 和 `prod` 关，只打印差异，由发布流程把迁移当独立一步跑。
 `mysql.auto_migrate: true|false` 可覆盖。`--verify` 下什么都不做。接管模式（`devkit takeover`）下不管怎么配都不改表：本机实例连的是共享的 dev 库，本地模型里可能有没推送的改动，所以只打印差异（推送模型、发布服务后 dev 的表自然跟上）。一张表只由一个服务迁移（它所属的领域），别的服务只读。
@@ -262,6 +262,81 @@ GORM，GORM 改之前还会逐列再比一遍。字段没有显式 `type:` 直�
 
 测试：`testx.New(t, "ser-bet", testx.WithMySQL(""), testx.WithModels(mysql.Bet{}))`，一个空库（同一进程的测试依次复用，每个测试开始前清空），框架表和本服务的表都在，
 哪里都没有 SQL 迁移。
+
+### 显式 SQL 迁移：`--migrate`
+
+`--migrate` 在发布前执行带版本号的 SQL 文件，执行完退出。服务正常启动时不会执行这些文件。
+该命令在 `kitexx.NewRuntime` 和 `app.Setup` 之前运行，只打开本服务的 MySQL 数据库。
+它按运行时相同的规则解析 `mysql.source` 的 `static`、`platform` 和 `service`：
+`platform` 和 `service` 还会从 Nacos 读取 `infra.yaml`，`platform` 会读取平台的数据源表。
+
+如果 `mysql.source` 为 `service`，但尚未配置服务自己的数据库，
+`--migrate`、`--migrate-baseline` 和 `--migrate-resolve` 会在连接数据库前拒绝执行。
+请配置服务自己的数据库；如果服务需要迁移共享租户数据库，请显式设置：
+
+```yaml
+mysql:
+  source: platform
+```
+
+过渡期间，服务正常启动时仍会回退到共享租户数据库。
+
+```sh
+./order --migrate
+./order --migrate --migrate-dir=/app/migrations
+./order --migrate --migrate-lock-timeout=2m
+./order --migrate-baseline=3
+./order --migrate-resolve=4:applied
+./order --migrate-resolve=4:retry
+```
+
+| 参数 | 含义 |
+|------|------|
+| `--migrate` | 执行所有待执行的迁移后退出 |
+| `--migrate-dir=<dir>` | 迁移文件目录；默认依次查找 `./migrations`、可执行文件旁的 `migrations`、可执行文件相对路径 `../migrations` |
+| `--migrate-lock-timeout=<duration>` | 等待同一数据库其他迁移的时长；默认 `60s` |
+| `--migrate-baseline=<version>` | 将截至该版本的迁移记录为已执行，不执行 SQL，然后退出 |
+| `--migrate-resolve=<version>:applied` | 检查并手动完成处于 dirty 状态的迁移后，将其标记为已执行并退出 |
+| `--migrate-resolve=<version>:retry` | 手动撤销 dirty 迁移已产生的部分变更后，将其标记为待执行并退出 |
+
+文件命名为 `<version>_<description>.up.sql`，例如 `000001_init.up.sql`，与
+`testx.WithMySQL(dir)` 读取的是同一批文件。版本号是正整数，按数值顺序执行，允许有间隔。
+一个文件可以包含多条以分号分隔的语句，不支持 MySQL 客户端的 `DELIMITER` 命令。
+加载文件时，执行器会在连接数据库前拒绝空文件、仅含注释的文件、使用 `DELIMITER` 的文件，以及字符串或标识符引号未闭合的文件。
+`/*!40101 ... */` 这类 MySQL 可执行注释会保留并发送给 MySQL。
+字符串和带引号的标识符中的注释符号及 `DELIMITER` 文本按内容本身处理。
+`*.down.sql` 文件不会被执行。迁移执行后不要修改或删除文件：执行器会比较 SHA-256 校验和，
+遇到已修改、缺失或顺序错乱的文件会拒绝执行。
+
+`testx.WithMySQL(dir)` 同样按数值版本顺序执行带版本号的文件，
+并继续支持没有数字版本号的旧测试文件名。
+
+如果迁移目录不存在或不包含 `*.up.sql` 文件，所有迁移命令（包括设置基线和恢复操作）
+都会在连接数据库前报错退出。服务正常启动时不会读取该目录。
+
+执行器在整条命令期间使用同一个专用连接持有 MySQL `GET_LOCK`，每个数据库一把锁。
+`schema_migrations` 保留兼容的 `version` 和 `dirty` 字段，供 `--verify` 读取。
+独立的 `schema_migrations_audit` 表记录每次尝试的版本、文件、SHA-256 `checksum`、
+`duration_ms`、`executor`、状态和错误。执行人默认为操作系统用户和主机名；
+可设置 `MIGRATION_EXECUTOR` 标明流水线或发布。迁移账号需要有创建和修改本服务数据表的权限，
+包括这两张表。
+
+如果数据库中已有其他迁移工具的记录（`schema_migrations`、`flyway_schema_history`、
+`goose_db_version` 或 Liquibase 的 `DATABASECHANGELOG`），执行器会停止，不做任何更改。
+确认该数据库已经包含哪些迁移后，运行 `--migrate-baseline=<version>`。
+当 `schema_migrations` 中有记录时，基线版本必须与其版本一致。
+由 `rt.AutoMigrate` 建表的数据库也可以用同样的方式设置基线。
+
+MySQL 的 DDL 会隐式提交。执行每个文件前，执行器会将其标记为 dirty；如果文件执行失败或进程中止，
+数据库保持 dirty，之后的运行会拒绝继续。检查数据库后，选择一种 `--migrate-resolve` 操作。
+恢复操作本身不执行迁移文件。如果无法将失败记录写入 `schema_migrations_audit`，
+执行器会输出警告日志，数据库仍保持 dirty。
+
+接管模式下拒绝所有迁移命令。迁移完成后，服务照常启动：在 `uat` 和 `prod` 中，
+`rt.AutoMigrate` 仍只读检查结构漂移，`--verify` 会检查 `schema_migrations` 是否为 dirty。
+
+Go 程序使用 `mysqlx.Migrate(ctx, target, mysqlx.MigrationOptions{Dir: "migrations"})`；
+服务模板调用 `kitexx.MigrateFlag()` 和 `kitexx.RunMigrate(cfg)`。
 
 ### 用 `redisx` 连 Redis，以及幂等请求
 

@@ -369,7 +369,8 @@ mysql:
 
 **The table structure lives in the project's `lib/model/mysql`, one Go struct
 per table; the service that owns a table brings it up to date at start-up.**
-No SQL migration files for business tables, no `CREATE TABLE` in a repo:
+By default, business tables need no SQL migration files and a repo has no `CREATE TABLE`
+(for changes that need hand-written SQL, see [Explicit SQL migrations](#explicit-sql-migrations---migrate)):
 
 ```go
 // app/app.go
@@ -413,7 +414,7 @@ narrow a type (a shorter varchar, a smaller integer or a signed one made
 unsigned, fewer decimal digits, text to varchar: the service refuses to start
 and names the column, because the ALTER could truncate or reject rows); any
 change that needs data backfilled. Those go through a hand-written migration
-agreed with whoever runs the database.
+agreed with whoever runs the database, executed with `--migrate`.
 
 Where it is allowed: on in `local` and `dev`, where the schema follows the
 code; off in `uat` and `prod`, where it only logs what differs and the
@@ -429,6 +430,97 @@ declares them.
 Tests: `testx.New(t, "ser-bet", testx.WithMySQL(""), testx.WithModels(mysql.Bet{}))`
 gives an empty database with the framework tables and the service's tables
 from the models; no SQL migrations anywhere.
+
+### Explicit SQL migrations: `--migrate`
+
+`--migrate` applies versioned SQL files before a release and exits. Normal
+service start-up never runs these files. The command runs before
+`kitexx.NewRuntime` and `app.Setup`; it opens only the service's MySQL database.
+It resolves `mysql.source` `static`, `platform` and `service` as the runtime does:
+`platform` and `service` also read `infra.yaml` from Nacos, and `platform` reads
+the platform's datasource table.
+
+If `mysql.source` is `service` and the service's own database is not configured,
+`--migrate`, `--migrate-baseline` and `--migrate-resolve` refuse to run before
+connecting to a database. Configure the service's own database, or, if the
+service needs to migrate the shared tenant database, explicitly set:
+
+```yaml
+mysql:
+  source: platform
+```
+
+Normal service start-up still falls back to the shared tenant database during
+the transition.
+
+```sh
+./order --migrate
+./order --migrate --migrate-dir=/app/migrations
+./order --migrate --migrate-lock-timeout=2m
+./order --migrate-baseline=3
+./order --migrate-resolve=4:applied
+./order --migrate-resolve=4:retry
+```
+
+| Flag | Meaning |
+|------|---------|
+| `--migrate` | apply every pending migration and exit |
+| `--migrate-dir=<dir>` | directory of migration files; default `./migrations`, then `migrations` next to the executable, then `../migrations` relative to the executable |
+| `--migrate-lock-timeout=<duration>` | how long to wait for another migration of the same database; default `60s` |
+| `--migrate-baseline=<version>` | record every migration up to this version as already applied, without executing SQL, and exit |
+| `--migrate-resolve=<version>:applied` | after inspecting and completing a dirty migration by hand, mark it applied and exit |
+| `--migrate-resolve=<version>:retry` | after undoing the partial changes of a dirty migration by hand, mark it pending and exit |
+
+Files are named `<version>_<description>.up.sql`, for example
+`000001_init.up.sql`, the same files `testx.WithMySQL(dir)` reads. Versions are
+positive integers and run in numeric order; gaps are allowed. A file may contain
+several statements separated by semicolons. The MySQL client's `DELIMITER`
+command is not supported. When loading files, before connecting to a database,
+the executor rejects files that are empty or contain only comments, files
+that use `DELIMITER`, and files with unterminated quoted strings or identifiers. MySQL executable comments such as `/*!40101 ... */` are
+preserved and sent to MySQL. Comments and `DELIMITER` text inside strings and
+quoted identifiers are treated as part of those values. `*.down.sql` files are
+never executed. Do not edit or
+remove a migration after it was applied: the executor compares SHA-256 checksums
+and refuses changed, missing or out-of-order files.
+
+`testx.WithMySQL(dir)` also runs numbered files in numeric version order. It
+continues to accept legacy test file names without a numeric version.
+
+If the migration directory is missing or contains no `*.up.sql` files, every
+migration command, including baseline and resolve, exits with an error before
+connecting to a database. Normal service start-up does not read this directory.
+
+The executor holds a MySQL `GET_LOCK`, one per database, on a single dedicated
+connection for the whole command. `schema_migrations` keeps the compatible
+`version` and `dirty` columns that `--verify` reads. The separate
+`schema_migrations_audit` table records each attempt's version, file, SHA-256
+`checksum`, `duration_ms`, `executor`, status and error. The executor defaults to
+the OS user and host; set `MIGRATION_EXECUTOR` to name a pipeline or release.
+The migration account needs permission to create and change the service's tables,
+including these two.
+
+If the database already has records from another migration tool
+(`schema_migrations`, `flyway_schema_history`, `goose_db_version` or Liquibase's
+`DATABASECHANGELOG`), the executor stops without changing anything. Check which
+files that database already contains, then run `--migrate-baseline=<version>`.
+When `schema_migrations` has a record, the baseline must equal its version.
+A database whose tables were created by `rt.AutoMigrate` can be baselined the
+same way.
+
+MySQL commits DDL implicitly. Before each file the executor marks it dirty; if
+the file fails or the process stops, the database stays dirty and later runs
+refuse to continue. Inspect the database and choose one `--migrate-resolve`
+action. Resolution itself executes no migration file. If the failure cannot be
+recorded in `schema_migrations_audit`, the executor logs a warning; the database
+remains dirty.
+
+Every migration command is refused in takeover mode. After the migration, the
+service starts as usual: in `uat` and `prod`, `rt.AutoMigrate` remains a read-only
+drift check, and `--verify` checks that `schema_migrations` is not dirty.
+
+Go programs use `mysqlx.Migrate(ctx, target, mysqlx.MigrationOptions{Dir: "migrations"})`;
+the service templates call `kitexx.MigrateFlag()` and `kitexx.RunMigrate(cfg)`.
 
 ### Redis with `redisx`, and idempotent requests
 
