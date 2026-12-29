@@ -417,8 +417,12 @@ same way.
   under plain `db.Transaction`.
 - `mysqlx/replica.go`: optional `mysql.read_addr` opens a separate pool for
   `Runtime.ReadDB`; every connection sets `transaction_read_only`. Without it
-  `ReadDB` is `DB`. A configured replica never falls back to the primary.
-  `closeMySQL` closes both pools once.
+  `ReadDB` is a read-only handle on the primary's pool (`WrapReadOnly`), where
+  the GORM guard is all there is: `readStatementAllowed` therefore scans the
+  statement like MySQL does (`readTokens`) and judges the statement, not its
+  first word: `WITH ... DELETE`, a second statement behind `;` and the
+  executable comments (`/*! ... */`) are refused. A configured replica never
+  falls back to the primary. `closeMySQL` closes both pools once.
 - `redisx/statbuffer.go`, `kitexx/statbuffer.go`: statistics only, never
   financial ledgers. Lua moves increments into a pending batch; MySQL records
   the batch id and writes counters in one transaction; only then is the pending

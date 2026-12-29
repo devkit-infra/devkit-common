@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -100,19 +99,166 @@ func OpenRead(ctx context.Context, primary Target, cfg Config) (*gorm.DB, error)
 	return db, nil
 }
 
-var readLeading = regexp.MustCompile(`^[\s(]*(?:(?:/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$))[\s(]*)*`)
-var readWord = regexp.MustCompile(`^[A-Za-z]+`)
+// readToken is one thing a statement says outside parentheses, quotes and
+// comments.
+type readToken struct {
+	kind byte   // 'w' word, 'g' a parenthesised group, 'q' quoted, ',' ';' or 'o' any other character
+	word string // of a word, in lower case
+}
 
-// readStatementAllowed accepts the statements a reporting query uses. The
-// server enforces read-only transactions as well; this also refuses statements
-// that would change the session back to read-write.
+// readTokens scans a statement the way MySQL does: quotes with backslash and
+// doubled-quote escapes, `--` comments only when a space follows (`1 --1` is
+// arithmetic), `#` and `/* */` comments. ok is false for what cannot be judged:
+// an unclosed quote, comment or parenthesis, and the executable comments
+// (`/*! ... */`, `/*M! ... */`), whose content the server runs.
+func readTokens(q string) (toks []readToken, ok bool) {
+	depth := 0
+	add := func(t readToken) {
+		if depth == 0 {
+			toks = append(toks, t)
+		}
+	}
+	for i := 0; i < len(q); {
+		c := q[i]
+		switch {
+		case c == ' ' || (c >= '\t' && c <= '\r'):
+			i++
+		case c == '#', c == '-' && strings.HasPrefix(q[i:], "--") && (i+2 == len(q) || q[i+2] <= ' '):
+			n := strings.IndexByte(q[i:], '\n')
+			if n < 0 {
+				return toks, depth == 0
+			}
+			i += n + 1
+		case c == '/' && strings.HasPrefix(q[i:], "/*"):
+			if strings.HasPrefix(q[i:], "/*!") || strings.HasPrefix(q[i:], "/*M!") {
+				return nil, false
+			}
+			n := strings.Index(q[i+2:], "*/")
+			if n < 0 {
+				return nil, false
+			}
+			i += 2 + n + 2
+		case c == '\'' || c == '"' || c == '`':
+			i++
+			for closed := false; !closed; {
+				if i >= len(q) {
+					return nil, false
+				}
+				switch {
+				case q[i] == '\\' && c != '`':
+					i += 2
+				case q[i] == c && i+1 < len(q) && q[i+1] == c:
+					i += 2
+				case q[i] == c:
+					i++
+					closed = true
+				default:
+					i++
+				}
+			}
+			add(readToken{kind: 'q'})
+		case c == '(':
+			add(readToken{kind: 'g'})
+			depth++
+			i++
+		case c == ')':
+			if depth == 0 {
+				return nil, false
+			}
+			depth--
+			i++
+		case isReadWordByte(c):
+			start := i
+			for i < len(q) && isReadWordByte(q[i]) {
+				i++
+			}
+			add(readToken{kind: 'w', word: strings.ToLower(q[start:i])})
+		case c == ',' || c == ';':
+			add(readToken{kind: c})
+			i++
+		default:
+			add(readToken{kind: 'o'})
+			i++
+		}
+	}
+	return toks, depth == 0
+}
+
+func isReadWordByte(c byte) bool {
+	return c == '_' || c == '$' || c >= 0x80 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// readStatementAllowed accepts the statements a reporting query uses: one
+// statement that begins with a reading keyword. The server enforces read-only
+// transactions on a replica as well; without a replica (WrapReadOnly) this is
+// all there is, so that a write through rt.ReadDB fails on a laptop the way it
+// fails where there is a replica. It judges the statement itself, not its
+// first word: `WITH ... DELETE` begins with a reading keyword and writes, and
+// a comment the server executes can hold a statement in front of a SELECT.
 func readStatementAllowed(query string) bool {
-	rest := query[len(readLeading.FindString(query)):]
-	switch strings.ToLower(readWord.FindString(rest)) {
-	case "select", "with", "show", "describe", "desc", "explain", "table", "values":
+	toks, ok := readTokens(query)
+	if !ok {
+		return false
+	}
+	for i, t := range toks {
+		if t.kind == ';' {
+			if i != len(toks)-1 {
+				return false // a second statement
+			}
+			toks = toks[:i]
+		}
+	}
+	if len(toks) == 0 {
+		return false
+	}
+	if toks[0].kind == 'g' {
+		return true // (SELECT ...) UNION (SELECT ...)
+	}
+	if toks[0].kind != 'w' {
+		return false
+	}
+	switch toks[0].word {
+	case "select", "show", "describe", "desc", "explain", "table", "values":
+		// EXPLAIN ANALYZE of a DELETE or UPDATE changes nothing (MySQL 8.4).
 		return true
+	case "with":
+		return readsAfterWith(toks[1:])
 	}
 	return false
+}
+
+// readsAfterWith reports whether the statement behind a list of common table
+// expressions (`[RECURSIVE] name [(columns)] AS (...) [, ...]`) reads.
+func readsAfterWith(toks []readToken) bool {
+	i := 0
+	is := func(kind byte, word string) bool {
+		return i < len(toks) && toks[i].kind == kind && (word == "" || toks[i].word == word)
+	}
+	if is('w', "recursive") {
+		i++
+	}
+	for {
+		if !is('w', "") && !is('q', "") {
+			return false
+		}
+		i++
+		if is('g', "") && i+1 < len(toks) && toks[i+1].kind == 'w' && toks[i+1].word == "as" {
+			i++ // the column list
+		}
+		if !is('w', "as") {
+			return false
+		}
+		i++
+		if !is('g', "") {
+			return false
+		}
+		i++
+		if !is(',', "") {
+			break
+		}
+		i++
+	}
+	return is('g', "") || is('w', "select") || is('w', "table") || is('w', "values")
 }
 
 // WrapReadOnly returns a read-only GORM handle sharing the underlying *sql.DB
