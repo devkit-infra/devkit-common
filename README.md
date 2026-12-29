@@ -1517,6 +1517,93 @@ request field. Authorization (what a principal may do) is not here.
 
 A back-office gateway records who did what: `hertzx.Audit(h, openAPI, sink)` (installed after RequireLogin in app.Setup) produces one `AuditEntry` per audited operation, whatever its outcome: time, realm and uid, the operation's title from the IDL, method, path, permission point, the request body and the response body, each as JSON with secret-looking keys redacted at any depth, arrays included (password, token, key, card, ID numbers, bank accounts...; a form body is redacted the same way, any other body is not recorded, only its size; since v0.82.0 JSON that does not parse is such a body and no longer read as a form: a body that starts with `{`, `[` or `"`, or one of whose keys does not look like a field name, keeps only its size, because a key is never redacted and a broken body's fragments, secrets included, became keys; and the 1001 `msg` of `hertzx.Bind` no longer carries the excerpt of the body the JSON decoder prints after its reason, which went into the answer and from there into the entry) and at most 4 KiB, cut at a character boundary and ended with `hertzx.AuditTruncated`, HTTP status and business code, trace id, client IP, user agent and the device id the client sent (`X-Device-Id`, through the Client middleware), duration. Which operations: `// @audit` on the IDL method always (a login), `// @noaudit` never, otherwise every operation with a permission point that is not a `.view`. Handlers write nothing. The sink decides where entries go; `hertzx.NewAsyncSink(store)` turns a batch store (an RPC to the account service, a table) into a sink that never blocks a request: a queue of 1000, flushed every second or 100 entries, one retry of the batch and then entry by entry (one refused entry does not lose the others; three refusals in a row mean the store is down and drop the rest of the batch at once, reason `store_down`), drops logged and counted in `audit_entries_dropped_total{reason}`; close it with kitexx.OnShutdown so the queue is flushed.
 
+### Several tenants in one deployment (`tenant:`)
+
+A deployment serves one tenant unless it says otherwise: `TENANT_CODE` names
+the tenant, the data sources are that tenant's, and nothing in a request says
+whose it is. That is `tenant.mode: deployment`, the default, and nothing below
+applies to it.
+
+`tenant.mode: request` is shared compute: one set of processes serves every
+tenant, each request names its tenant, and the tenants share the database,
+where the service's own queries keep them apart by a tenant column. The
+framework carries the tenant, checks it and keys its own data by it; which
+tenants exist and how a request names one is the project's.
+
+```yaml
+tenant:
+  mode: request   # or TENANT_MODE=request on every service of the deployment
+```
+
+The tenant is one value in the request context, `tenantx.ID(ctx)`, carried
+from service to service like the trace id and the login. Every entry needs one:
+
+| Entry | Where the tenant comes from | Without one |
+| --- | --- | --- |
+| HTTP request | the resolver given to `hertzx.Tenants(h, resolve)` in `app.Setup` | 400, code 1001; the server does not start without a resolver |
+| RPC | the caller's context | refused, code 1001 |
+| Event | the envelope's `tenant_id`, written from the publisher's context | not handled, parked in the dead-letter topic |
+| Delayed task | the row's `tenant_id`, written by `Schedule` | not run, fails with the reason |
+| Job, post-deploy check | none: the code names the tenant it works for, `ctx, err := tenantx.With(ctx, "tenant_a")` | its RPCs, events and tasks are refused |
+
+```go
+// app.Setup of a gateway: the tenant is the host the request came to
+hertzx.Tenants(h, func(ctx context.Context, c *app.RequestContext) (string, error) {
+    return tenantOfHost(string(c.Host())) // the project's own table; an error refuses the request
+})
+```
+
+The resolver runs before the login check, on a request nothing has vouched
+for: it must read something the client cannot simply set to another tenant
+(a header the client writes is not, unless an edge writes it).
+
+What the framework then does by itself:
+
+- **Login** (`authx`): a token carries its tenant (`tid`), and is a login at
+  that tenant only; the gateway refuses another tenant's token with 1004.
+  Sessions are per tenant: uid 7 of two tenants are two principals.
+  `identity.mode: enforce` makes every RPC service check the same; run it,
+  because the tenant a call names is a claim of the caller, like the login.
+- **Keys**: the permission cache, idempotency records and
+  `hertzx.SlidingLimitUser` are per tenant.
+- **Later work**: `Publish`, `PublishTx` and `delayx.Schedule` record the
+  tenant of the context and refuse a context without one; handlers run as
+  that tenant. `Cancel` and `Abort` reach the tasks of the context's tenant.
+  The `outbox` and `delayed_task` tables need a `tenant_id` column: created
+  with it, added where auto migrate is on, named in the start-up error
+  elsewhere (`kafkax.OutboxTenantColumn`, `delayx.TenantColumn`).
+- **Reports**: `:tenant` is the tenant of the query's context.
+- **Logs, traces, audit**: a `tenant` field, a `tenant.id` span attribute,
+  `AuditEntry.Tenant`.
+
+What stays the service's:
+
+- **Every query names the tenant.** Tables carry a tenant column and every
+  statement filters by `tenantx.ID(ctx)`; the framework does not rewrite SQL.
+- **Its own Redis keys and names**: `redisx.Cache`, `redisx.WithLock`,
+  `StatBuffer` and `SlidingLimiter` are keyed by what the service passes,
+  which must include the tenant.
+- **Callbacks** (`webhookx`): a third party's callback names no tenant; the
+  handler finds it (from the verified payload) and continues with
+  `tenantx.With`.
+- **Restricting who may speak for a tenant**: a call without a user's token (a
+  consumer, a job, a service acting for itself) is as trustworthy as the
+  calling service; `callers:` and `service_identity:` say which services may
+  call what.
+
+`TENANT_CODE` keeps one meaning in both modes: it selects the deployment's
+data sources (`source: platform`). With `tenant.mode: request` it names the
+shared pool, not a business tenant.
+
+A call that names a tenant and reaches a deployment of `mode: deployment` is
+served when it names that deployment's tenant and refused (1007) otherwise: a
+tenant with a deployment of its own can sit behind a shared gateway.
+
+Not covered: a database per tenant with shared compute (one pool per tenant
+chosen per request), and any tenant topology (a platform tenant, cross-tenant
+administration, domain tables), which is the project's to build on these.
+`testx.WithTenantPerRequest()` gives a service's tests the mode.
+
 ### Liveness and readiness probes
 
 The metrics listener (`metrics.enabled: true`, port 9091 unless `metrics.addr`

@@ -973,6 +973,72 @@ log / enforce（拒绝，1007）；没写时取环境变量 `SERVICE_IDENTITY`�
 
 后台网关记录谁做了什么：`hertzx.Audit(h, openAPI, sink)`（app.Setup 里装在 RequireLogin 之后）对每个被审计的接口每次调用记一条 `AuditEntry`，不论成功失败：时间、realm 与 uid、IDL 里的接口标题、方法、路径、权限点、请求体和响应体（JSON 任意层级含数组、表单都打码：password、token、key、card、证件号、银行账号等键的值换成 ***；其他格式不记内容只记大小——v0.82.0 起解不开的 JSON 也算这一类、不再当表单解析：以 `{`、`[`、`"` 开头的，或有任何一个键不像字段名的请求体只记大小，因为键从不打码，而坏 JSON 的碎片连同里面的密钥会变成键；`hertzx.Bind` 回的 1001 `msg` 也不再带 JSON 解码器在原因后面打印的请求体片段，那段文字会随响应进审计；各最多 4 KiB，在字符边界上截并以 `hertzx.AuditTruncated` 结尾）、HTTP 状态与业务码、trace id、来源 IP、User-Agent 与客户端送来的设备号（`X-Device-Id`，经 Client 中间件）、耗时。哪些接口记：IDL 方法注释 `// @audit` 一定记（登录），`// @noaudit` 不记，其余看权限点——有且不以 `.view` 结尾就记。handler 不写任何东西。sink 决定记到哪；`hertzx.NewAsyncSink(store)` 把"存一批"的函数（调账号服务的 RPC、写表）变成不阻塞请求的 sink：队列 1000、每秒或满 100 条刷一次、失败整批重试一次后逐条存（一条被拒不连累同批；连续 3 条被拒判定存储宕了，同批剩下的直接丢弃，原因 `store_down`）、丢弃记日志并计入指标 `audit_entries_dropped_total{reason}`；用 kitexx.OnShutdown 注册 Close 以便退出前刷完。
 
+### 一套部署服务多个租户（`tenant:`）
+
+默认情况下一套部署只服务一个租户：`TENANT_CODE` 指定租户，数据源是这个租户的，请求里不说自己是谁的。
+这是 `tenant.mode: deployment`，也是默认值，下面的内容都与它无关。
+
+`tenant.mode: request` 是共享计算：一套进程服务所有租户，每个请求带着自己的租户，各租户共用数据库，
+由服务自己的查询按租户列区分。框架负责传递租户、核对租户、让自己的数据按租户分开；
+有哪些租户、请求怎么表明租户，由项目决定。
+
+```yaml
+tenant:
+  mode: request   # 或者给这套部署的每个服务设置 TENANT_MODE=request
+```
+
+租户是请求上下文里的一个值，`tenantx.ID(ctx)`，像 trace id 和登录者一样在服务之间传递。每个入口都必须有租户：
+
+| 入口 | 租户从哪来 | 没有时 |
+| --- | --- | --- |
+| HTTP 请求 | `app.Setup` 里用 `hertzx.Tenants(h, resolve)` 登记的解析函数 | 400，业务码 1001；没有登记解析函数时服务不启动 |
+| RPC | 调用方的上下文 | 拒绝，业务码 1001 |
+| 事件 | 信封里的 `tenant_id`，发布时取自发布方的上下文 | 不处理，进死信主题 |
+| 延迟任务 | 行里的 `tenant_id`，`Schedule` 时写入 | 不执行，记下原因后失败 |
+| 定时任务、部署后检查 | 没有：代码自己指定为谁工作，`ctx, err := tenantx.With(ctx, "tenant_a")` | 它发出的 RPC、事件、任务会被拒绝 |
+
+```go
+// 网关的 app.Setup：租户就是请求到的域名
+hertzx.Tenants(h, func(ctx context.Context, c *app.RequestContext) (string, error) {
+    return tenantOfHost(string(c.Host())) // 项目自己的表；返回错误就拒绝请求
+})
+```
+
+解析函数在登录检查之前运行，这时请求还没有任何凭据：它读的东西不能是客户端随手就能改成别的租户的
+（客户端自己写的请求头不算，除非是边缘节点写的）。
+
+之后框架自己做的事：
+
+- **登录**（`authx`）：令牌带着租户（`tid`），只在这个租户下算登录；网关对别的租户的令牌回 1004。
+  会话按租户分开：两个租户的 uid 7 是两个人。`identity.mode: enforce` 让每个 RPC 服务做同样的核对；
+  请打开它，因为调用声称的租户和登录者一样，是调用方写的。
+- **键**：权限缓存、幂等记录、`hertzx.SlidingLimitUser` 都按租户分开。
+- **之后才执行的工作**：`Publish`、`PublishTx`、`delayx.Schedule` 记下上下文的租户，上下文里没有租户时拒绝；
+  handler 以该租户运行。`Cancel` 和 `Abort` 只作用于上下文所在租户的任务。
+  `outbox` 和 `delayed_task` 表需要 `tenant_id` 列：新表自带，能自动迁移的环境会补上，
+  其他环境在启动报错里指出（`kafkax.OutboxTenantColumn`、`delayx.TenantColumn`）。
+- **报表**：`:tenant` 是查询上下文的租户。
+- **日志、链路、审计**：`tenant` 字段、span 属性 `tenant.id`、`AuditEntry.Tenant`。
+
+仍然由服务负责的事：
+
+- **每条查询都写租户。** 表带租户列，每条语句按 `tenantx.ID(ctx)` 过滤；框架不改写 SQL。
+- **服务自己的 Redis 键和名字**：`redisx.Cache`、`redisx.WithLock`、`StatBuffer`、`SlidingLimiter`
+  的键由服务传入，必须包含租户。
+- **回调**（`webhookx`）：第三方的回调不带租户；handler 从验过签的内容里找出租户，再用 `tenantx.With` 继续。
+- **限制谁可以代表租户说话**：没有用户令牌的调用（消费者、定时任务、服务自己发起的调用）的可信程度
+  等于调用它的服务；哪些服务能调什么由 `callers:` 和 `service_identity:` 决定。
+
+`TENANT_CODE` 在两种模式下含义相同：它选定这套部署的数据源（`source: platform`）。
+在 `tenant.mode: request` 下它指的是共享的这一池资源，不是某个业务租户。
+
+带着租户的调用到了 `mode: deployment` 的部署：租户就是该部署的租户时处理，否则以 1007 拒绝。
+所以独占一套部署的租户可以放在共享网关后面。
+
+不在范围内：共享计算下每个租户一个数据库（按请求选择连接池），以及任何租户拓扑
+（平台租户、跨租户管理、域名表），这些由项目在以上机制之上自己实现。
+服务的测试用 `testx.WithTenantPerRequest()` 打开这个模式。
+
 ### 存活与就绪探针
 
 `/healthz` 和 `/readyz` 由指标监听端口提供（`metrics.enabled: true`，端口默认 9091，可用 `metrics.addr` 修改），

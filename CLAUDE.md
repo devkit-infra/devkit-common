@@ -1026,6 +1026,43 @@ same way.
   first line break, real or the two characters `\n`, strips the quotes and
   caps at 120 bytes. `TestBindErrorDoesNotEchoBody` runs the real decoder
   through `Bind` + `Audit`, so a sonic upgrade that changes the format shows.
+- `tenantx` and `tenant.mode` (2026-12-29, not released yet): the owner decided to support shared
+  compute, several tenants served by one set of processes. Until then the model was one tenant,
+  one complete deployment (2026-10-07, under `httpx` above); that stays the default
+  (`tenant.mode: deployment`) and nothing changes for it: no key, no token, no table. The proposal
+  that started it asked for four forms at once; what was built is the first, logical isolation
+  (tenants share the database, the service's queries carry a tenant column). A database per tenant
+  chosen per request is a different runtime (`rt.DB` is one handle opened at start, and the
+  migrations, the outbox relay, the delayed tasks, the read replica are built on it) and is not
+  started. Rules that are easy to undo by accident:
+  - *Two questions, two functions.* `tenantx.ID(ctx)` is the tenant the request names, "" in a
+    deployment that is one tenant's: everything that must not change there (the framework's Redis
+    keys, the token's claim) asks it. `kitexx.TenantID(ctx)` falls back to `TENANT_CODE`, for what
+    means the same in both modes (a log field, a limit's dimension). Keying by the fallback would
+    rename every session key of every existing deployment at the upgrade.
+  - *Mode deployment drops a tenant it is handed.* `TenantCheck` serves a call that names this
+    deployment's tenant, refuses another's, and removes the name from the context, so that no key
+    here is by tenant for some requests only.
+  - *The tenant is a claim, like the login.* For a call with a user's token `identity:` compares
+    the token's `tid` with it (`tenant_mismatch`); for a call without one it is as trustworthy as
+    the calling service. A start in mode request without `identity.mode: enforce` warns.
+  - *Fail closed at every entry*: HTTP (no resolver: no start; no tenant: 400 / 1001), RPC
+    (1001), event (dead letter), delayed task (fails), `Publish` / `PublishTx` / `Schedule` / a
+    report query without a tenant in the context (an error). Nothing is done "for nobody".
+  - *Keys named after a principal carry the tenant*: authx `auth:sess` / `auth:sessions`
+    (`t:<tenant>:<realm>:<uid>`), the permission cache, the idempotency key. The last one was not
+    in the proposal's list of gaps; neither were `hertzx.Guard` (per IP, left shared) or the keys
+    a service names itself (`redisx.Cache`, `WithLock`, `StatBuffer`, `SlidingLimiter`), which stay
+    the service's to qualify.
+  - *`delayx.Cancel` / `Abort` are by tenant*: they name tasks by kind and key, and two tenants
+    number their orders independently.
+  - *The tenant columns are optional*: `outbox.tenant_id` and `delayed_task.tenant_id` are
+    omitted from the INSERT in mode deployment, so tables from before them need no change;
+    `EnsureFrameworkTables` asks for them only in mode request.
+  - Not built, on purpose: any resolver (host, header, path are the project's), any topology
+    (platform tenant, cross-tenant administration), SQL rewriting, and a machine check that a
+    service's queries name the tenant, which is devkit lint's to do before a project relies on
+    this.
 - `etcdx` was removed in v0.20.0: nothing in the stack runs etcd.
 
 - `kitexx.VersionEnv` (`APP_VERSION`, v0.24.0): `Bootstrap` fills `cfg.Log.Version`
